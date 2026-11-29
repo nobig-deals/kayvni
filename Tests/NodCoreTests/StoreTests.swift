@@ -1,0 +1,400 @@
+import Testing
+import Foundation
+@testable import NodCore
+
+private func msg(_ account: Int64, _ id: String, thread: String, date: Int64, from: String = "Radka Lípová",
+                 subject: String = "Přístupy do Shoptetu", body: String = "posílám slíbené přístupy",
+                 flags: MessageFlags = [.unread], inInbox: Bool = true) -> IncomingMessage {
+    IncomingMessage(accountId: account, providerId: id, providerThreadId: thread, date: date, fromName: from,
+                    fromAddr: "radka@example.com", recipients: ["me@example.com"], subject: subject,
+                    snippet: String(body.prefix(80)), bodyText: body, flags: flags, inInbox: inInbox)
+}
+
+private func makeStore() throws -> (Store, Int64) {
+    let store = try Store()
+    let account = try store.addAccount(Account(kind: "gmail", email: "me@example.com", name: "Studio", color: "#2F6FED"))
+    return (store, account.id!)
+}
+
+@Test func ingestGroupsMessagesIntoThreads() throws {
+    let (store, a) = try makeStore()
+    let r = try store.ingest([
+        msg(a, "m1", thread: "t1", date: 100),
+        msg(a, "m2", thread: "t1", date: 200, from: "Tomáš Beran", body: "druhá zpráva"),
+        msg(a, "m3", thread: "t2", date: 150, subject: "Nabídka"),
+    ])
+    #expect(r.inserted == 3)
+    let threads = try store.threads()
+    #expect(threads.map(\.subject) == ["Přístupy do Shoptetu", "Nabídka"])
+    #expect(threads[0].messageCount == 2)
+    #expect(threads[0].unreadCount == 2)
+    #expect(threads[0].lastDate == 200)
+    #expect(threads[0].snippet == "druhá zpráva")
+    #expect(threads[0].participants.contains("Tomáš Beran"))
+    #expect(try store.messages(inThread: threads[0].id).map(\.text) == ["posílám slíbené přístupy", "druhá zpráva"])
+}
+
+@Test func ingestingTheSameMessageAgainOnlyRefreshesFlags() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 100)])
+    let r = try store.ingest([msg(a, "m1", thread: "t1", date: 100, flags: [])])
+    #expect(r == Store.IngestResult(inserted: 0, updated: 1, queuedForTriage: 0))
+    let t = try store.threads()
+    #expect(t.count == 1)
+    #expect(t[0].messageCount == 1)
+    #expect(t[0].unreadCount == 0)
+}
+
+@Test func onlyRecentInboundMailIsQueuedForClaude() throws {
+    let (store, a) = try makeStore()
+    let r = try store.ingest([
+        msg(a, "old", thread: "t-old", date: 100),
+        msg(a, "new", thread: "t-new", date: 1_000),
+        msg(a, "archived", thread: "t-arch", date: 1_000, inInbox: false),
+        msg(a, "draft", thread: "t-draft", date: 1_000, flags: [.draft]),
+    ], triageSince: 500)
+    #expect(r.queuedForTriage == 1)
+    let claimed = try store.claimTriageJobs(limit: 10, now: 2_000)
+    #expect(claimed.count == 1)
+    #expect(try store.thread(claimed[0])?.subject == "Přístupy do Shoptetu")
+    #expect(try store.claimTriageJobs(limit: 10, now: 2_000).isEmpty)
+}
+
+@Test func pagingByCursorWalksTheWholeListWithoutGapsOrRepeats() throws {
+    let (store, a) = try makeStore()
+    // Many threads share a timestamp, which is where naive paging breaks.
+    try store.ingest((0..<250).map { msg(a, "m\($0)", thread: "t\($0)", date: Int64($0 / 10)) })
+    var seen: [Int64] = []
+    var cursor: ThreadCursor?
+    while true {
+        let page = try store.threads(after: cursor, limit: 40)
+        if page.isEmpty { break }
+        seen += page.map(\.id)
+        cursor = ThreadCursor(after: page.last!)
+    }
+    #expect(seen.count == 250)
+    #expect(Set(seen).count == 250)
+}
+
+@Test func searchIgnoresDiacriticsAndMatchesPrefixes() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([
+        msg(a, "m1", thread: "t1", date: 100, subject: "Nabídka na web", body: "v příloze posílám nabídku na konfigurátor"),
+        msg(a, "m2", thread: "t2", date: 200, subject: "Oběd", body: "platí ta jedna v bistru?"),
+    ])
+    #expect(try store.search("nabidka konfig").map(\.subject) == ["Nabídka na web"])
+    #expect(try store.search("OBED").map(\.subject) == ["Oběd"])
+    #expect(try store.search("radka").count == 2)          // sender is indexed
+    #expect(try store.search("neexistuje").isEmpty)
+    #expect(try store.search("\"; DROP").isEmpty)           // punctuation never reaches FTS syntax
+}
+
+@Test func triageMovesThreadIntoItsStateAndActingMovesItOn() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 1_000)], triageSince: 0)
+    let id = try store.threads()[0].id
+    let proposal = Proposal(kind: .reply, label: "Odeslat odpověď", summary: "Poděkovat a přiložit harmonogram.", draft: "Ahoj Radko", why: "Slíbil jsi ho do pátku.")
+    try store.saveTriage(TriageRecord(threadId: id, state: .me, chip: "Chce odpověď", gist: "Radka chce harmonogram",
+                                      points: ["Posílá přístupy"], proposal: proposal, topic: "Lípa & syn",
+                                      model: "test", promptVersion: 1, inputHash: "h"))
+    var row = try #require(try store.thread(id))
+    #expect(row.state == .me)
+    #expect(row.gist == "Radka chce harmonogram")
+    #expect(row.proposal != nil)
+    #expect(try store.stateCounts() == [.me: 1])
+    #expect(try store.topics().map(\.name) == ["Lípa & syn"])
+    #expect(try store.threads(ThreadFilter(state: .me)).count == 1)
+    #expect(try store.pendingTriageCount() == 0)
+    #expect(try store.triage(forThread: id)?.proposalValue == proposal)
+
+    try store.markActed(threadId: id, newState: .done)
+    row = try #require(try store.thread(id))
+    #expect(row.state == .done)
+    #expect(row.proposal == nil)
+    #expect(try store.stateCounts().isEmpty)
+}
+
+@Test func aNewMessageInATriagedThreadQueuesItAgain() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 1_000)], triageSince: 0)
+    let id = try store.claimTriageJobs(limit: 1, now: 2_000)[0]
+    try store.saveTriage(TriageRecord(threadId: id, state: .done, chip: "Vyřízeno", gist: "g", points: [], proposal: nil,
+                                      topic: nil, model: "test", promptVersion: 1, inputHash: "h"))
+    try store.ingest([msg(a, "m2", thread: "t1", date: 3_000)], triageSince: 0)
+    #expect(try store.claimTriageJobs(limit: 1, now: 4_000) == [id])
+}
+
+@Test func failedJobsAreRetriedLaterAndGiveUpEventually() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 1_000)], triageSince: 0)
+    let now = Int64(Date().timeIntervalSince1970)
+    let id = try store.claimTriageJobs(limit: 1, now: now)[0]
+    try store.failTriageJob(threadId: id, error: "429", retryAfter: 60, maxAttempts: 2)
+    #expect(try store.claimTriageJobs(limit: 1, now: now).isEmpty)          // not yet
+    #expect(try store.claimTriageJobs(limit: 1, now: now + 120) == [id])    // second attempt
+    try store.failTriageJob(threadId: id, error: "429", retryAfter: 60, maxAttempts: 2)
+    #expect(try store.claimTriageJobs(limit: 1, now: now + 10_000).isEmpty) // gave up
+}
+
+@Test func removingAnAccountTakesItsMailOutOfSearchToo() throws {
+    let (store, a) = try makeStore()
+    let other = try store.addAccount(Account(kind: "gmail", email: "b@example.com", name: "Osobní", color: "#9A5BD0")).id!
+    try store.ingest([msg(a, "m1", thread: "t1", date: 100, subject: "Nabídka"), msg(other, "m2", thread: "t2", date: 200, subject: "Nabídka domů")])
+    try store.removeAccount(a)
+    #expect(try store.threads().map(\.subject) == ["Nabídka domů"])
+    #expect(try store.search("nabidka").map(\.subject) == ["Nabídka domů"])
+}
+
+@Test func eventsAreSavedEditedListedByTimeAndDeleted() throws {
+    let (store, a) = try makeStore()
+    var meeting = try store.saveEvent(CalendarEvent(accountId: a, title: "Meeting s Petrem", start: 1_000, end: 4_600, location: "Kancelář",
+                                                    video: "meet", attendees: [Attendee(name: "Petr Hruška", email: "petr@example.com")]))
+    try store.saveEvent(CalendarEvent(accountId: a, title: "Dřív", start: 100, end: 200))
+    #expect(try store.events(from: 0, to: 10_000).map(\.title) == ["Dřív", "Meeting s Petrem"])
+    #expect(try store.events(from: 300, to: 1_500).map(\.title) == ["Meeting s Petrem"])     // only what overlaps
+    #expect(try store.events(from: 0, to: 10_000)[1].attendees == [Attendee(name: "Petr Hruška", email: "petr@example.com")])
+
+    meeting.title = "Meeting s Petrem a Janou"
+    meeting.attendees.append(Attendee(name: "Jana Malá"))
+    meeting.latitude = 50.08; meeting.longitude = 14.43
+    try store.saveEvent(meeting)
+    let saved = try store.events(from: 0, to: 10_000)[1]
+    #expect(saved.title == "Meeting s Petrem a Janou")
+    #expect(saved.attendees.map(\.name) == ["Petr Hruška", "Jana Malá"])
+    #expect(saved.latitude == 50.08)
+    #expect(saved.video == "meet")
+
+    try store.deleteEvent(meeting.id!)
+    #expect(try store.events(from: 0, to: 10_000).map(\.title) == ["Dřív"])
+}
+
+@Test func anEventKnownToTheProviderIsKeptAsATombstoneWhenDeleted() throws {
+    let (store, a) = try makeStore()
+    var e = CalendarEvent(accountId: a, title: "Ze serveru", start: 100, end: 200)
+    e.providerId = "google-1"
+    let id = try store.saveEvent(e).id!
+    try store.deleteEvent(id)
+    #expect(try store.events(from: 0, to: 1_000).isEmpty)
+    #expect(try store.db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM event WHERE deleted = 1 AND dirty = 1") } == 1)
+}
+
+@Test func contactsComeFromReceivedMailMostFrequentFirst() throws {
+    let (store, a) = try makeStore()
+    func from(_ id: String, _ name: String, _ addr: String, flags: MessageFlags = []) -> IncomingMessage {
+        IncomingMessage(accountId: a, providerId: id, providerThreadId: id, date: 100, fromName: name, fromAddr: addr, subject: "s", snippet: "", bodyText: "b", flags: flags)
+    }
+    try store.ingest([from("1", "Petr Hruška", "petr@hruska.example"), from("2", "Petr Hruška", "Petr@hruska.example"),
+                      from("3", "Petr Novotný", "novotny@example.com"), from("4", "Radka Lípová", "radka@example.com"),
+                      from("5", "Michal", "me@example.com", flags: [.sent])])
+    #expect(try store.contacts(matching: "petr").map(\.name) == ["Petr Hruška", "Petr Novotný"])
+    #expect(try store.contacts(matching: "petr")[0].messages == 2)
+    #expect(try store.contacts(matching: "radk").map(\.email) == ["radka@example.com"])
+    #expect(try store.contacts(matching: "michal").isEmpty)       // the owner's own sent mail is not a contact
+}
+
+@Test func draftsAreKeptEditedQueuedAndDeleted() throws {
+    let (store, a) = try makeStore()
+    var d = try store.saveDraft(Draft(accountId: a, recipients: "radka@example.com", subject: "Harmonogram", body: "Ahoj"))
+    #expect(try store.drafts().map(\.subject) == ["Harmonogram"])
+    d.body = "Ahoj Radko"
+    d.state = "queued"
+    try store.saveDraft(d)
+    let saved = try store.drafts(accountId: a)
+    #expect(saved.count == 1)
+    #expect(saved[0].body == "Ahoj Radko")
+    #expect(saved[0].state == "queued")
+    try store.deleteDraft(d.id!)
+    #expect(try store.drafts().isEmpty)
+    #expect(Draft(accountId: a, body: "jen podpis").isBlank)
+}
+
+@Test func eachAccountHasItsOwnSignature() throws {
+    let (store, a) = try makeStore()
+    let b = try store.addAccount(Account(kind: "gmail", email: "b@example.com", name: "Osobní", color: "#9A5BD0")).id!
+    #expect(try store.signature(accountId: a) == "")
+    try store.setSignature("Michal, Studio", accountId: a)
+    try store.setSignature("M.", accountId: b)
+    try store.setSignature("Michal, nové studio", accountId: a)
+    #expect(try store.signature(accountId: a) == "Michal, nové studio")
+    #expect(try store.signature(accountId: b) == "M.")
+}
+
+@Test func spamAndTrashStayOutOfTheNormalLists() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 100, subject: "Výhra"), msg(a, "m2", thread: "t2", date: 200, subject: "Nabídka"),
+                      msg(a, "m3", thread: "t3", date: 300, subject: "Newsletter")])
+    let ids = Dictionary(uniqueKeysWithValues: try store.threads().map { ($0.subject, $0.id) })
+    try store.setCategory(ids["Výhra"]!, .spam, byUser: true)
+    try store.setCategory(ids["Newsletter"]!, .newsletter, byUser: false)
+    try store.setTrashed(ids["Nabídka"]!, true)
+    #expect(try store.threads().map(\.subject) == ["Newsletter"])
+    #expect(try store.threads(ThreadFilter(category: .spam)).map(\.subject) == ["Výhra"])
+    #expect(try store.threads(ThreadFilter(trashed: true)).map(\.subject) == ["Nabídka"])
+    #expect(try store.search("nabidka").isEmpty)
+    #expect(try store.unreadByCategory() == [.spam: 1, .newsletter: 1])
+}
+
+@Test func triageDoesNotOverwriteAKindTheOwnerChose() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 100)])
+    let id = try store.threads()[0].id
+    try store.setCategory(id, .important, byUser: true)
+    try store.saveTriage(TriageRecord(threadId: id, state: .fyi, chip: "c", gist: "g", points: [], proposal: nil, topic: nil,
+                                      category: .newsletter, model: "t", promptVersion: 1, inputHash: "h"))
+    #expect(try store.thread(id)?.category == .important)
+    try store.setCategory(id, nil, byUser: false)
+    try store.saveTriage(TriageRecord(threadId: id, state: .fyi, chip: "c", gist: "g", points: [], proposal: nil, topic: nil,
+                                      category: .newsletter, model: "t", promptVersion: 1, inputHash: "h2"))
+    #expect(try store.thread(id)?.category == .newsletter)
+}
+
+@Test func aSenderRuleFilesNewMailWithoutAskingClaude() throws {
+    let (store, a) = try makeStore()
+    try store.setSenderRule("Radka@Example.com", .newsletter)
+    let r = try store.ingest([msg(a, "m1", thread: "t1", date: 1_000)], triageSince: 0)
+    #expect(r.queuedForTriage == 0)
+    #expect(try store.threads()[0].category == .newsletter)
+    try store.setSenderRule("radka@example.com", .important)
+    let r2 = try store.ingest([msg(a, "m2", thread: "t2", date: 1_000)], triageSince: 0)
+    #expect(r2.queuedForTriage == 1)          // important mail still needs Claude's reading
+    #expect(try store.senderRules().map(\.address) == ["radka@example.com"])
+    #expect(try store.senderRules().first?.category == .important)
+    try store.setSenderRule("radka@example.com", nil)
+    #expect(try store.senderRules().isEmpty)
+}
+
+@Test func archiveTrashReadAndUndo() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 100), msg(a, "m2", thread: "t1", date: 200)])
+    let id = try store.threads()[0].id
+    let before = try #require(try store.snapshot(id))
+    try store.archive(id)
+    #expect(try store.thread(id)?.state == .done)
+    try store.setTrashed(id, true)
+    #expect(try store.threads().isEmpty)
+    try store.restore(before)
+    #expect(try store.threads().map(\.id) == [id])
+    #expect(try store.thread(id)?.state == nil)
+    try store.setRead(id, true)
+    #expect(try store.thread(id)?.unreadCount == 0)
+    try store.setRead(id, false)
+    #expect(try store.thread(id)?.unreadCount == 1)
+    #expect(try store.lastSender(id)?.address == "radka@example.com")
+}
+
+@Test func feedbackIsKeptNewestFirst() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 100)])
+    let id = try store.threads()[0].id
+    try store.addFeedback(Feedback(threadId: id, sender: "Radka", subject: "s", aiState: "fyi", aiCategory: "normal", userState: "me", userCategory: nil))
+    try store.addFeedback(Feedback(threadId: id, sender: "Radka", subject: "s", aiState: "me", aiCategory: nil, userState: nil, userCategory: "important", note: "klienti jsou důležití"))
+    #expect(try store.corrections().map(\.note) == ["klienti jsou důležití", ""])
+    #expect(try store.correctionCount() == 2)
+    try store.clearCorrections()
+    #expect(try store.corrections().isEmpty)
+}
+
+@Test func theIncomingQueueShowsWhatWaitsIsReadAndFailed() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 1_000), msg(a, "m2", thread: "t2", date: 900), msg(a, "m3", thread: "t3", date: 100)], triageSince: 500)
+    let ids = Dictionary(uniqueKeysWithValues: try store.threads().map { ($0.lastDate, $0.id) })
+    #expect(try store.threads(ThreadFilter(queue: true)).map(\.lastDate) == [1_000, 900])   // the old one never went to Claude
+    #expect(try store.queueCounts() == ["pending": 2])
+
+    let now = Int64(Date().timeIntervalSince1970)
+    let first = try store.claimTriageJobs(limit: 1, now: now)[0]
+    #expect(try store.thread(first)?.jobStatus == "running")
+    try store.failTriageJob(threadId: first, error: "Claude API 500", retryAfter: 60, maxAttempts: 1)
+    #expect(try store.thread(first)?.jobStatus == "failed")
+    #expect(try store.thread(first)?.jobError == "Claude API 500")
+    #expect(try store.queueCounts() == ["pending": 1, "failed": 1])
+
+    try store.enqueueTriage(first)
+    try store.enqueueTriage(ids[100]!)
+    #expect(try store.queueCounts() == ["pending": 3])
+    #expect(try store.claimTriageJobs(limit: 2, now: now).count == 2)   // the two re-queued ones go first
+    try store.requeueInterrupted()
+    #expect(try store.queueCounts() == ["pending": 3])
+    #expect(try store.thread(ids[900]!)?.isInQueue == true)
+}
+
+@Test func aContactProfileGathersMailTopicsAndMeetings() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([
+        msg(a, "m1", thread: "t1", date: 100, subject: "Harmonogram"),
+        msg(a, "m2", thread: "t1", date: 300, from: "Michal", subject: "Re: Harmonogram", flags: [.sent]),
+        msg(a, "m3", thread: "t2", date: 500, subject: "Fotky"),
+        IncomingMessage(accountId: a, providerId: "m4", providerThreadId: "t3", date: 600, fromName: "Jana Malá", fromAddr: "jana@example.com",
+                        subject: "Reference", snippet: "", bodyText: "b"),
+    ], triageSince: 0)
+    let t2 = try store.threads().first { $0.subject == "Fotky" }!.id
+    try store.saveTriage(TriageRecord(threadId: t2, state: .them, chip: "Slíbila fotky", gist: "Radka slíbila fotky", points: [], proposal: nil,
+                                      topic: "Lípa & syn", model: "t", promptVersion: 1, inputHash: "h"))
+    try store.saveEvent(CalendarEvent(accountId: a, title: "Kickoff", start: 2_000, end: 3_000, attendees: [Attendee(name: "Radka Lípová", email: "RADKA@example.com")]))
+    try store.saveEvent(CalendarEvent(accountId: a, title: "Minule", start: 10, end: 20, attendees: [Attendee(name: "Radka Lípová", email: "radka@example.com")]))
+    try store.saveEvent(CalendarEvent(accountId: a, title: "Bez ní", start: 2_000, end: 3_000))
+    try store.saveContactNote(ContactNote(address: "Radka@Example.com", summary: "Majitelka e-shopu.", facts: ["Tyká si s tebou."], messageCount: 2, model: "t"))
+
+    let p = try #require(try store.contactProfile("radka@example.com", now: 1_000))
+    #expect(p.name == "Radka Lípová")
+    #expect(p.received == 2)
+    #expect(p.sent == 1)
+    #expect(p.first == 100 && p.last == 500)
+    #expect(p.accountIds == [a])
+    #expect(p.open.map(\.gist) == ["Radka slíbila fotky"])
+    #expect(p.topics == ["Lípa & syn"])
+    #expect(p.events.map(\.title) == ["Kickoff", "Minule"])
+    #expect(p.note?.factList == ["Tyká si s tebou."])
+    #expect(try store.personMessages("radka@example.com").map(\.subject) == ["Fotky", "Re: Harmonogram", "Harmonogram"])
+    #expect(try store.contactProfile("nikdo@example.com") == nil)
+}
+
+@Test func contactStatsCountMonthsRepliesStartsAndColleagues() throws {
+    let (store, a) = try makeStore()
+    let now: Int64 = 1_795_510_800                      // 24 November 2026
+    func m(_ id: String, _ thread: String, _ ago: Int64, owner: Bool = false, from: String = "Radka Lípová", addr: String = "radka@lipa.example", body: String) -> IncomingMessage {
+        IncomingMessage(accountId: a, providerId: id, providerThreadId: thread, date: now - ago, fromName: owner ? "Michal" : from,
+                        fromAddr: owner ? "me@example.com" : addr, subject: "s", snippet: "", bodyText: body, flags: owner ? [.sent] : [])
+    }
+    try store.ingest([
+        m("1", "t1", 3 * 86_400, body: "Ahoj, máš to?\nRadka Lípová, +420 123 455 902"),
+        m("2", "t1", 3 * 86_400 - 3_600, owner: true, body: "Ahoj, pošlu zítra."),
+        m("3", "t2", 70 * 86_400, owner: true, body: "Ahoj Radko, posílám návrh."),
+        m("4", "t2", 70 * 86_400 - 1_800, body: "Díky, mrknu na to."),
+        m("5", "t3", 10 * 86_400, from: "Tomáš Beran", addr: "tomas@lipa.example", body: "Dobrý den"),
+    ])
+    let t1 = try store.threads().first { $0.lastDate == now - 3 * 86_400 + 3_600 }!.id
+    try store.saveTriage(TriageRecord(threadId: t1, state: .me, chip: "c", gist: "g", points: [], proposal: nil, topic: nil, tone: .urgent,
+                                      model: "t", promptVersion: 1, inputHash: "h"))
+    let s = try store.contactStats("radka@lipa.example", now: now)
+    #expect(s.monthly.reduce(0, +) == 4)
+    #expect(s.monthly[11] == 2)                        // this month
+    #expect(s.theirReply == 1_800)
+    #expect(s.yourReply == 3_600)
+    #expect(s.startedByThem == 1 && s.startedByYou == 1)
+    #expect(s.phone == "+420 123 455 902")
+    #expect(s.formality == Formality.Reading(them: .ty, you: .ty))
+    #expect(s.tones == [.urgent])
+    #expect(s.domain == "lipa.example")
+    #expect(s.colleagues.map(\.name) == ["Tomáš Beran"])
+    #expect(s.lastFromThem == now - 3 * 86_400)
+}
+
+@Test func aProposedEventBecomesAnIntervalAndRemembersItsThread() throws {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "Europe/Prague")!
+    let e = ProposedEvent(title: "Besídka", date: "2026-12-16", start: "16:00", durationMinutes: 90)
+    let span = try #require(e.interval(in: cal))
+    #expect(span.end - span.start == 90 * 60)
+    #expect(Date(timeIntervalSince1970: TimeInterval(span.start)).formatted(.iso8601) == "2026-12-16T15:00:00Z")
+    #expect(ProposedEvent(title: "x", date: "16. 12.", start: "16:00", durationMinutes: 30).interval(in: cal) == nil)
+
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 100)])
+    let id = try store.threads()[0].id
+    let saved = try store.saveEvent(CalendarEvent(accountId: a, title: "Besídka", start: span.start, end: span.end, threadId: id))
+    try store.saveEvent(CalendarEvent(accountId: a, title: "Jiná", start: span.start, end: span.end))
+    #expect(try store.events(forThread: id).map(\.title) == ["Besídka"])
+    try store.deleteEvent(saved.id!)
+    #expect(try store.events(forThread: id).isEmpty)
+}

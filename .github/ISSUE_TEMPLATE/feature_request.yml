@@ -1,0 +1,15 @@
+name: Feature request
+description: Suggest something Kayvni should do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to get done
+      description: Describe the situation in your mail or calendar, not only the feature.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How you imagine it

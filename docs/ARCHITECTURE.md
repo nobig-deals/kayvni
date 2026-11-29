@@ -1,0 +1,138 @@
+# Kayvni: architektura
+
+Nativní macOS aplikace pro poštu a kalendář. Místo složek ukazuje, co kdo potřebuje, a ke každé konverzaci navrhne další krok, který uživatel potvrdí jednou klávesou. Tenhle dokument říká, jak je postavená a proč.
+
+## Rozhodnutí
+
+| Oblast | Volba | Proč |
+|---|---|---|
+| Jazyk a UI | Swift 6, SwiftUI, AppKit tam, kde SwiftUI nestačí | Nativní vzhled a výkon; menu bar, panel nad celou obrazovkou a EventKit jsou dostupné jen nativně |
+| Úložiště | SQLite přes GRDB, režim WAL | Jeden soubor, stovky tisíc řádků bez serveru, čtení neblokuje zápis |
+| Hledání | SQLite FTS5 bez uloženého textu, tokenizer bez diakritiky | Fulltext přes celou poštu lokálně; „nabidka“ najde „nabídka“ |
+| Stránkování | Podle pozice (datum, id), nikdy OFFSET | Hluboká stránka je stejně rychlá jako první |
+| Pošta | Rozhraní `IncomingMessage`, napojený Gmail API (`NodSync`) | Gmail API má vlákna, štítky a přírůstkovou synchronizaci; IMAP a Microsoft Graph se přidají za stejné rozhraní |
+| Kalendář | Události v lokální databázi; synchronizace přes Google Calendar API, EventKit pro ostatní účty | Pozvat lidi a vytvořit odkaz na Google Meet jde jen přes API poskytovatele. EventKit účastníky zapisovat neumí, hodí se jen na čtení a jednoduchý zápis |
+| Claude | Claude API přes HTTPS, klíč v Klíčence | Oficiální Swift SDK neexistuje; API klíč je jediná cesta, která obstojí i jako produkt pro další lidi |
+| Co jde Claudovi | Jen konverzace s novou příchozí zprávou za posledních 14 dní | Archiv se indexuje lokálně a neposílá se; cena roste s novou poštou, ne s velikostí archivu |
+| Fronta | Tabulka `ai_job` v databázi | Ukončení aplikace ani limit API nic neztratí; chyby se opakují s odstupem |
+| Bezpečnost návrhů | Claude nic nevykoná, jen navrhuje | Text mailu je cizí vstup; je zabalený a označený jako data a každý krok potvrzuje člověk |
+
+## Moduly
+
+- `Sources/NodCore`: schéma, zápis pošty (`Store.ingest`), seznamy, hledání, výsledky třídění, fronta.
+- `Sources/NodAI`: klient Claude API (`ClaudeClient`) a třídění (`TriageEngine`): sestavení dotazu, strukturovaný výstup, opakování, uložení.
+- `Sources/NodBench`: zátěžový test úložiště.
+- `App/`: SwiftUI aplikace (okno, menu bar, nastavení). Projekt generuje XcodeGen z `App/project.yml`.
+
+## Jak teče pošta
+
+1. Napojení na účet předá dávku zpráv do `Store.ingest`. Známé zprávy jen obnoví příznaky.
+2. Zpráva se uloží (hlavička, tělo zvlášť, fulltext) a přepočítá se řádek konverzace.
+3. Konverzace s čerstvou příchozí zprávou jde do fronty.
+4. `TriageEngine` bere frontu po několika, pošle konverzaci Claudovi a uloží stav, shrnutí, téma a návrh.
+5. Seznamy čtou jen tabulku `thread` spojenou s `triage`.
+
+Konverzace, která se od posledního třídění nezměnila, se znovu neposílá (otisk vstupu). Změna promptu zvedne `promptVersion` a staré výsledky se přepočítají.
+
+## Volání Claude API
+
+- `POST /v1/messages`, hlavička `anthropic-version: 2026-10-21`.
+- Výstup je vynucený schématem (`output_config.format`, `json_schema`), takže se neparsuje volný text.
+- Systémový prompt a vlastní pokyny uživatele tvoří stálý začátek dotazu s `cache_control`; proměnlivé věci (dnešní datum, známá témata, konverzace) jsou až za ním.
+- `output_config.effort` je `low`. Parametr `thinking` se neposílá, na Claude Opus 5.5 je přemýšlení vždy zapnuté.
+- U modelů, které to umí, se posílá `fallbacks: "default"` s hlavičkou `server-side-fallback-2026-07-01`.
+- Opakuje se při 408, 409, 429, 5xx a síťové chybě, s ohledem na `retry-after`. Odmítnutí (`refusal`) a useknutá odpověď (`max_tokens`) jsou chyby, ne výsledek.
+- Dlouhé zprávy se zkracují s viditelnou značkou v textu, citované starší zprávy se vypouštějí.
+
+## Naměřeno
+
+`swift build -c release --product nod-bench && .build/release/nod-bench 300000`, Mac s M3 Ultra, 300 000 zpráv ve zhruba 100 000 konverzacích:
+
+| Operace | Čas |
+|---|---|
+| Zápis 300 000 zpráv včetně fulltextu | 39,5 s |
+| První stránka veškeré pošty (60 řádků) | 1,0 ms |
+| Stránka v hloubce 30 000 řádků | 0,2 ms |
+| První stránka podle stavu nebo tématu | do 0,6 ms |
+| Počty v postranním panelu | 0,9 ms |
+| Otevření konverzace | 0,1 ms |
+| Fulltext, velmi časté slovo | 165 ms |
+| Fulltext, dvě slova v jednom účtu | 24 ms |
+| Zápis 200 nových zpráv (jedna synchronizace) | 23 ms |
+| Velikost databáze | 509 MB |
+
+Syntetická data mají malý slovník, takže každé slovo je ve velké části zpráv. Na skutečné poště bude hledání rychlejší.
+
+## Cena třídění
+
+Odhad, ne měření: 100 nových konverzací denně, 2 000 tokenů na vstupu a 500 na výstupu na konverzaci, bez započtení úspory z cache.
+
+| Model | Cena za konverzaci | Za měsíc |
+|---|---|---|
+| Claude Opus 5.5 (4 / 20 USD za milion tokenů) | 0,018 USD | asi 54 USD |
+| Claude Sonnet 5.5 (2 / 10 USD) | 0,009 USD | asi 27 USD |
+| Claude Haiku 5.5 (0,10 / 0,50 USD) | 0,00045 USD | asi 1,40 USD |
+
+Model se volí v Nastavení. Výchozí je Claude Opus 5.5.
+
+## Co ještě není
+
+Napojení Googlu (modul `Sources/NodSync`, v appce `GoogleService` a `OnboardingView`):
+
+- Přihlášení OAuth s PKCE v prohlížeči, návrat na jednorázový server na 127.0.0.1. Klient OAuth (typ Desktop app) si majitel založí v Google Cloud Console a onboarding načte stažený JSON do Klíčenky; trvalé přihlášení každého účtu je v Klíčence pod `google:<adresa>`. Rozsahy: `gmail.modify`, `calendar`, `openid email profile`.
+- Gmail: první synchronizace načte posledních 60 dní (`messages.list` + `messages.get`, 8 souběžně, po stovkách do `Store.ingest`), pak každou minutu jen změny přes `history.list`. Záložka Promo v Gmailu zařadí do Newsletterů bez Clauda, Sociální sítě do Oznámení. Archiv, koš, spam a přečteno se zrcadlí do Gmailu i s Vrátit. Odpověď z návrhu a nová zpráva se posílají přes `messages.send` se zpožděním 5 s, během kterého jde odeslání vrátit.
+- Google Kalendář: vybrané kalendáře 30 dní zpět a 120 dopředu se zrcadlí do tabulky `event` (`Store.mirrorEvents`, neodeslané místní změny nepřepíše), nové, upravené a smazané události jdou hned do Googlu, s pozvánkami a s odkazem na Meet. Celodenní události a odmítnuté pozvánky se zatím neukazují.
+- Podpis se při připojení převezme z Gmailu (`settings/sendAs`).
+- Ověřeno testy proti napodobené síti (`Tests/NodSyncTests`) včetně skutečného místního serveru pro návrat z přihlášení. Proti skutečnému Googlu neověřeno, dokud majitel nezaloží OAuth klienta.
+
+Blokuje ostatní:
+
+- Živé ověření proti Claude API a Googlu.
+- Microsoft 365 a IMAP.
+- Notarizace: aplikace je podepsaná Developer ID (no big deals s.r.o.) s hardened runtime, pro spuštění na jiném Macu ji ještě musí ověřit Apple (`notarytool`).
+
+Hotové nad ukázkovými daty: odpovědět, odpovědět všem, přeposlat, přečteno a nepřečteno, archiv, koš, spam, ruční přesun mezi stavy a složkami (Důležité, Newslettery, Oznámení, Spam), pravidla podle odesílatele a opravy třídění, které jdou Claudovi do zadání (posledních 40). Kalendář: listování měsícem a týdny, přehled „Stojí za pozornost“.
+Příchozí pošta jde přes složku Příchozí (fronta `ai_job`): u každé konverzace je vidět „Čeká na Clauda“, „Claude čte…“ nebo „Třídění se nepovedlo“ s možností zkusit znovu. Bez klíče se ukázková pošta třídí připravenými odpověďmi (`DemoTransport`) a výsledek to přizná. Kontaktní panel u konverzace: firma, role, telefon z podpisu, tykání a vykání (odhad z pozdravů a sloves v `Formality`, Claude ho může upřesnit), graf zpráv po měsících, medián doby odpovědi obou stran, kdo začíná, kdy píše, nálada posledních konverzací (`tone` z třídění) a další lidé ze stejné firemní domény (index na `fromDomain`). Dál souhrn od Clauda (`PersonSummarizer`, uložený v `contact_note`), rozjeté konverzace, schůzky a statistika pošty; složení profilu trvá u odesílatele s 21 000 zprávami 116 ms a běží mimo hlavní vlákno.
+
+Spotřeba Claude API: každé zodpovězené volání (i odmítnuté nebo useknuté, i ta se platí) zapíše `ClaudeClient.onUsage` do tabulky `api_usage` s modelem, účelem (třídění, shrnutí lidí, čtení události z věty), tokeny po druzích a cenou v USD podle ceníku z 29. 11. 2026 (`Pricing`, včetně levnějšího čtení z cache a dražšího pásma Haiku 5.5 nad 100 000 tokenů). Cena se ukládá k volání, pozdější změna ceníku historii nepřepíše. Ukázkové třídění bez klíče se nepočítá. Záložka Spotřeba v Nastavení ukazuje dnešek, tento a minulý měsíc, graf po dnech, rozpad podle účelu a modelu.
+
+Návrh „Přidat do kalendáře“ nese konkrétní události (`Proposal.events`: název, den, začátek, délka, místo, poznámka, příznak „čas odhadl Claude“). Panel je ukáže jako kartičky s datem, místem, účtem a tím, jestli je v tu dobu volno; každou jde odškrtnout a tlačítko říká, kolik událostí přidá. Potvrzení události opravdu zapíše do lokálního kalendáře s odkazem na konverzaci (`event.threadId`), lišta dole řekne co přibylo s tlačítky Ukázat a Vrátit, a konverzace pak ukazuje „Přidány 2 události do kalendáře“.
+
+Nastavení je standardní okno macOS se záložkami Obecné (spuštění po přihlášení, mini aplikace v liště, potvrzení smazání, panel s kontaktem), Účty, Podpisy, Claude (klíč v Klíčence s ověřením přes `GET /v1/models`, který nespotřebuje tokeny, model a odhad ceny, vlastní pokyny), Pravidla (pravidla podle odesílatele a opravy třídění, obojí jde smazat) a Pokročilé (umístění a velikost databáze, obnova ukázky). Ukazuje jen volby, které opravdu fungují.
+
+Základní funkce pošty, které chybí:
+
+- Přílohy: zobrazení, uložení, přiložení k nové zprávě.
+- Zobrazení HTML zpráv a obrázků v nich (zatím jen prostý text).
+- Skrytá kopie, více podpisů na účet, odložené odeslání a vrácení odeslané zprávy.
+- Upozornění na novou poštu, odložení zprávy na později.
+- Filtry v hledání (od koho, období, s přílohou).
+- Klávesové zkratky kromě Enter, šipek a Cmd+N; tisk.
+
+Základní funkce kalendáře, které chybí:
+
+- Opakované a celodenní události, připomenutí, časová pásma.
+- Posun a změna délky existující události tažením; denní a měsíční pohled; víkend.
+- Odpověď na pozvánku odeslaná organizátorovi, stav odpovědí pozvaných, volno a obsazeno u pozvaných.
+- Skutečné pozvánky a odkaz na Google Meet (potřebují Google Calendar API).
+- Upozornění na schůzku.
+
+Ostatní:
+
+- Tmavý vzhled. Okno je vždy světlé, podle prototypu.
+- Zpětné roztřídění starší pošty přes Batch API (poloviční cena).
+- Sandbox a notarizace.
+
+## Příkazy
+
+Ladicí přepínače aplikace: `-demo` (nová ukázková data), `-startView calendar`, `-box all`, `-compose`, `-select <název události>`, `-addText "…"`, `-snapshot <cesta>` (uloží okno pošty a kalendáře jako PNG, bez přepnutí na aplikaci), `-snapshotSettings <cesta>` (uloží každou záložku Nastavení), `-thread <začátek předmětu>` (vybere konverzaci), `-confirm` (s `-thread` potvrdí její návrh).
+
+```
+swift test                                   # jednotkové testy
+swift build -c release --product nod-bench   # zátěžový test
+cd App && xcodegen generate && xcodebuild -project Kayvni.xcodeproj -scheme Kayvni -derivedDataPath ../.build/xcode build
+open .build/xcode/Build/Products/Debug/Kayvni.app
+tools/install.sh                             # podepsaná Release do /Applications
+```
+
+Ikona se kreslí skriptem `tools/make-icon.swift` (obálka, jejíž chlopeň je fajfka).

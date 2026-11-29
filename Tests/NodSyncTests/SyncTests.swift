@@ -1,0 +1,215 @@
+import Foundation
+import Testing
+import NodCore
+@testable import NodSync
+
+/// Answers requests from a routing function and records them.
+final class FakeHTTP: HTTPSession, @unchecked Sendable {
+    private let lock = NSLock()
+    private var log: [URLRequest] = []
+    let route: @Sendable (URLRequest) -> (Int, String)
+    init(_ route: @escaping @Sendable (URLRequest) -> (Int, String)) { self.route = route }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        lock.withLock { log.append(request) }
+        let (status, body) = route(request)
+        return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+    var requests: [URLRequest] { lock.withLock { log } }
+}
+
+let config = GoogleClientConfig(clientId: "client.apps.googleusercontent.com", clientSecret: "secret")
+let tokenOK = #"{"access_token":"fresh","expires_in":3600,"token_type":"Bearer"}"#
+
+func session(_ http: FakeHTTP) -> GoogleSession {
+    GoogleSession(config: config, refreshToken: "refresh", http: http, pause: { _ in })
+}
+
+func b64(_ s: String) -> String { Base64URL.encode(Data(s.utf8)) }
+
+// MARK: Sign-in
+
+@Test func signInURLUsesPKCEAndAsksForOfflineAccess() throws {
+    // SHA-256 then base64url, checked against `openssl dgst -sha256 -binary | base64`.
+    #expect(GoogleOAuth.challenge(for: "dBjftJeZ4CVP-mJ92K1-uYb8MspcT7NWzUSs3YGdoHk") == "-PzokJwjV8sl-WDjhpu5uUgDjH-2ANZRB155n8eb9eM")
+    let url = GoogleOAuth.authURL(config: config, redirect: "http://127.0.0.1:5000", challenge: "abc", state: "s1", loginHint: nil)
+    let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
+    #expect(q["code_challenge_method"] == "S256" && q["access_type"] == "offline" && q["prompt"] == "consent")
+    #expect(q["scope"]!.contains("gmail.modify") && q["scope"]!.contains("auth/calendar"))
+    #expect(q["redirect_uri"] == "http://127.0.0.1:5000")
+
+    let claims = b64(#"{"email":"michal@example.com","name":"Michal"}"#)
+    #expect(GoogleOAuth.identity("h.\(claims).sig")?.email == "michal@example.com")
+
+    let installed = Data(#"{"installed":{"client_id":"a","client_secret":"b","redirect_uris":["http://localhost"]}}"#.utf8)
+    #expect(try GoogleClientConfig(downloaded: installed) == GoogleClientConfig(clientId: "a", clientSecret: "b"))
+    #expect(throws: GoogleError.self) { try GoogleClientConfig(downloaded: Data(#"{"web":{"client_id":"a","client_secret":"b"}}"#.utf8)) }
+}
+
+@Test func theLocalServerCatchesTheBrowsersRedirect() async throws {
+    let server = try LoopbackServer()
+    let port = try await server.start()
+    async let query = server.wait()
+    let (_, response) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/?state=s1&code=4%2Fabc")!)
+    #expect((response as? HTTPURLResponse)?.statusCode == 200)
+    let q = try await query
+    #expect(q["code"] == "4/abc" && q["state"] == "s1")
+    server.stop()
+}
+
+@Test func aSessionRefreshesItsTokenAndRetries() async throws {
+    let calls = Counter()
+    let http = FakeHTTP { r in
+        if r.url!.host() == "oauth2.googleapis.com" { return (200, tokenOK) }
+        let n = calls.next()
+        return n == 1 ? (401, #"{"error":{"message":"expired"}}"#) : n == 2 ? (429, "{}") : (200, #"{"emailAddress":"m@example.com","historyId":"7"}"#)
+    }
+    let profile = try await GmailAPI(session: session(http)).profile()
+    #expect(profile.historyId == "7")
+    let tokenCalls = http.requests.filter { $0.url!.host() == "oauth2.googleapis.com" }.count
+    #expect(tokenCalls == 2)                                  // first token, then a forced one after 401
+    #expect(http.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer fresh")
+}
+
+final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    func next() -> Int { lock.withLock { n += 1; return n } }
+}
+
+// MARK: Reading Gmail messages
+
+func gmailMessage(id: String, thread: String, labels: [String], from: String = "Radka Lípová <radka@example.com>",
+                  subject: String = "Harmonogram", date: Int64 = 1_700_000_000, parts: String? = nil) -> String {
+    let payload = parts ?? """
+    {"mimeType":"multipart/alternative","headers":[{"name":"From","value":"\(from)"},{"name":"Subject","value":"\(subject)"},
+     {"name":"To","value":"Michal <m@example.com>"},{"name":"Message-ID","value":"<\(id)@mail>"}],
+     "parts":[{"mimeType":"text/plain","headers":[{"name":"Content-Type","value":"text/plain; charset=UTF-8"}],"body":{"data":"\(b64("Ahoj Michale,\nposílám přístupy."))"}},
+              {"mimeType":"text/html","body":{"data":"\(b64("<p>Ahoj</p>"))"}}]}
+    """
+    return """
+    {"id":"\(id)","threadId":"\(thread)","labelIds":\(String(data: try! JSONSerialization.data(withJSONObject: labels), encoding: .utf8)!),
+     "snippet":"Ahoj Michale, pos&iacute;l&aacute;m","internalDate":"\(date * 1000)","sizeEstimate":1200,"payload":\(payload)}
+    """
+}
+
+@Test func gmailMessagesBecomeStoredMail() throws {
+    let plain = try JSONDecoder().decode(GmailMessage.self, from: Data(gmailMessage(id: "m1", thread: "t1", labels: ["INBOX", "UNREAD", "CATEGORY_PROMOTIONS"]).utf8))
+    let m = try #require(GmailMapper.incoming(plain, accountId: 1, ownAddress: "m@example.com"))
+    #expect(m.fromName == "Radka Lípová" && m.fromAddr == "radka@example.com")
+    #expect(m.bodyText == "Ahoj Michale,\nposílám přístupy.")
+    #expect(m.flags.contains(.unread) && m.inInbox && m.hint == .newsletter)
+    #expect(m.date == 1_700_000_000 && m.messageIdHeader == "<m1@mail>")
+
+    // Encoded subject, Latin-2 HTML only, an attachment, sent by the owner.
+    let html = Data([0x3C, 0x70, 0x3E, 0x50, 0xF8, 0xED, 0x6C, 0x6F, 0x68, 0x61, 0x3C, 0x2F, 0x70, 0x3E]) // "<p>Příloha</p>" in ISO-8859-2
+    let parts = """
+    {"mimeType":"multipart/mixed","headers":[{"name":"From","value":"m@example.com"},{"name":"Subject","value":"=?UTF-8?B?\(Data("Nabídka".utf8).base64EncodedString())?="}],
+     "parts":[{"mimeType":"text/html","headers":[{"name":"Content-Type","value":"text/html; charset=\\"iso-8859-2\\""}],"body":{"data":"\(Base64URL.encode(html))"}},
+              {"mimeType":"application/pdf","filename":"nabidka.pdf","body":{"attachmentId":"a1","size":100}}]}
+    """
+    let sent = try JSONDecoder().decode(GmailMessage.self, from: Data(gmailMessage(id: "m2", thread: "t1", labels: ["SENT"], parts: parts).utf8))
+    let s = try #require(GmailMapper.incoming(sent, accountId: 1, ownAddress: "m@example.com"))
+    #expect(s.subject == "Nabídka" && s.bodyText == "Příloha")
+    #expect(s.flags.contains(.sent) && s.flags.contains(.attachment) && !s.inInbox)
+
+    let spam = try JSONDecoder().decode(GmailMessage.self, from: Data(gmailMessage(id: "m3", thread: "t2", labels: ["SPAM"]).utf8))
+    #expect(GmailMapper.incoming(spam, accountId: 1, ownAddress: "m@example.com") == nil)
+
+    #expect(MIMEWords.decode("=?iso-8859-2?Q?P=F8=EDli=B9_=BElu=BBou=E8k=FD?=") == "Příliš žluťoučký")
+    #expect(HTMLText.plain("<style>p{}</style><p>Ahoj&nbsp;Radko</p><ul><li>jedna</li></ul>") == "Ahoj Radko\n• jedna")
+    #expect(Address.list(#""Novák, Petr" <p@x.example>, jana@y.example"#) == [#""Novák, Petr" <p@x.example>"#, "jana@y.example"])
+}
+
+@Test func aReplyIsAProperMessageInTheSameThread() throws {
+    let mail = MailComposer(fromName: "Michal Č.", fromAddress: "m@example.com", to: ["Radka Lípová <radka@example.com>"],
+                            subject: "Re: Harmonogram", body: "Ahoj Radko,\nposílám.", inReplyTo: "<m1@mail>", references: ["<m0@mail>", "<m1@mail>"])
+    let text = mail.message
+    #expect(text.contains("To: =?UTF-8?B?\(Data("Radka Lípová".utf8).base64EncodedString())?= <radka@example.com>"))
+    #expect(text.contains("In-Reply-To: <m1@mail>\r\nReferences: <m0@mail> <m1@mail>"))
+    let body = text.components(separatedBy: "\r\n\r\n")[1].replacingOccurrences(of: "\r\n", with: "")
+    #expect(String(data: Data(base64Encoded: body)!, encoding: .utf8) == "Ahoj Radko,\r\nposílám.")
+    #expect(Base64URL.decode(mail.raw) == Data(text.utf8))
+}
+
+// MARK: Syncing a mailbox
+
+@Test func gmailSyncReadsRecentMailThenOnlyChanges() async throws {
+    let store = try Store()
+    let account = try store.addAccount(Account(kind: "gmail", email: "m@example.com", name: "Gmail", color: "#2F6FED")).id!
+    let now = Int64(Date().timeIntervalSince1970)
+    let phase = Counter()
+    let http = FakeHTTP { r in
+        let path = r.url!.path(), query = r.url!.query() ?? ""
+        if r.url!.host() == "oauth2.googleapis.com" { return (200, tokenOK) }
+        if path.hasSuffix("/profile") { return (200, #"{"emailAddress":"m@example.com","historyId":"100"}"#) }
+        if path.hasSuffix("/messages") { return (200, #"{"messages":[{"id":"m1"},{"id":"m2"}]}"#) }
+        if path.hasSuffix("/history") {
+            #expect(query.contains("startHistoryId=100"))
+            return (200, #"{"history":[{"messagesAdded":[{"message":{"id":"m3"}}]},{"labelsAdded":[{"message":{"id":"m1"}}]}],"historyId":"120"}"#)
+        }
+        if path.hasSuffix("/messages/m1") {
+            // First read: in the inbox. After the change: moved to Trash.
+            return (200, gmailMessage(id: "m1", thread: "t1", labels: phase.next() == 1 ? ["INBOX", "UNREAD"] : ["TRASH"], date: now - 3_600))
+        }
+        if path.hasSuffix("/messages/m2") { return (200, gmailMessage(id: "m2", thread: "t2", labels: ["INBOX"], date: now - 40 * 86_400)) }
+        if path.hasSuffix("/messages/m3") { return (200, gmailMessage(id: "m3", thread: "t3", labels: ["INBOX", "UNREAD"], date: now - 60)) }
+        return (404, "{}")
+    }
+    let sync = GmailSync(api: GmailAPI(session: session(http)), store: store, accountId: account, ownAddress: "m@example.com")
+    #expect(try await sync.run() == 2)
+    #expect(try store.threads().count == 2)
+    #expect(try store.queueCounts()["pending"] == 1)            // only the recent one goes to Claude
+    #expect(try JSONDecoder().decode(GmailSync.State.self, from: store.account(account)!.syncState!).historyId == "100")
+
+    #expect(try await sync.run() == 1)                          // only the new message
+    let t1 = try #require(try store.thread(accountId: account, providerThreadId: "t1"))
+    #expect(try store.thread(t1)?.trashed == true)              // trashed in Gmail, trashed here
+    #expect(try JSONDecoder().decode(GmailSync.State.self, from: store.account(account)!.syncState!).historyId == "120")
+}
+
+// MARK: Calendar
+
+@Test func googleEventsAreMirroredAndLocalChangesSentBack() async throws {
+    let store = try Store()
+    let account = try store.addAccount(Account(kind: "gmail", email: "m@example.com", name: "Gmail", color: "#2F6FED")).id!
+    let soon = Date().addingTimeInterval(86_400)
+    let stamp = GoogleCalendarAPI.stamp
+    let remote = """
+    {"items":[
+     {"id":"e1","status":"confirmed","summary":"Kickoff","start":{"dateTime":"\(stamp(soon))"},"end":{"dateTime":"\(stamp(soon.addingTimeInterval(3_600)))"},
+      "hangoutLink":"https://meet.google.com/abc","attendees":[{"email":"m@example.com","self":true,"responseStatus":"needsAction"},{"email":"radka@example.com","displayName":"Radka","responseStatus":"accepted"}]},
+     {"id":"e2","status":"confirmed","summary":"Svátek","start":{"date":"2026-12-24"},"end":{"date":"2026-12-25"}},
+     {"id":"e3","status":"confirmed","summary":"Odmítnuto","start":{"dateTime":"\(stamp(soon))"},"end":{"dateTime":"\(stamp(soon.addingTimeInterval(600)))"},
+      "attendees":[{"email":"m@example.com","self":true,"responseStatus":"declined"}]}
+    ]}
+    """
+    let http = FakeHTTP { r in
+        if r.url!.host() == "oauth2.googleapis.com" { return (200, tokenOK) }
+        switch (r.httpMethod ?? "GET", r.url!.path()) {
+        case ("GET", let p) where p.hasSuffix("/events"): return (200, remote)
+        case ("POST", let p) where p.hasSuffix("/events"): return (200, #"{"id":"new1","hangoutLink":"https://meet.google.com/new"}"#)
+        case ("DELETE", _): return (204, "")
+        default: return (404, "{}")
+        }
+    }
+    let api = GoogleCalendarAPI(session: session(http))
+    let sync = GoogleCalendarSync(api: api, store: store, accountId: account, calendarIds: ["m@example.com"], defaultCalendar: "m@example.com")
+    try await sync.pull()
+    let from = Int64(Date().timeIntervalSince1970), to = from + 3 * 86_400
+    var events = try store.events(from: from, to: to)
+    #expect(events.map(\.title) == ["Kickoff"])                 // all-day and declined are left out
+    #expect(events[0].status == "tentative" && events[0].video == "meet" && events[0].attendees.map(\.name) == ["Radka"])
+
+    // A new local event with Meet goes to Google; deleting the mirrored one deletes it there.
+    let local = try store.saveEvent(CalendarEvent(accountId: account, title: "Schůzka s Petrem", start: from + 7_200, end: from + 10_800, video: "meet"))
+    try store.deleteEvent(events[0].id!)
+    #expect(try await sync.push() == 2)
+    let sentBody = try #require(http.requests.first { $0.httpMethod == "POST" && $0.url!.host() == "www.googleapis.com" }?.httpBody)
+    #expect(String(decoding: sentBody, as: UTF8.self).contains("hangoutsMeet"))
+    #expect(http.requests.contains { $0.httpMethod == "DELETE" && $0.url!.path().hasSuffix("/events/e1") })
+    events = try store.events(from: from, to: to)
+    #expect(events.map(\.providerId) == ["m@example.com|new1"])
+    #expect(events.first?.videoURL == "https://meet.google.com/new" && events.first?.id == local.id)
+    #expect(try store.pendingEvents(accountId: account).isEmpty)
+}

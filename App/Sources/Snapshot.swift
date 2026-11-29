@@ -1,0 +1,75 @@
+import AppKit
+import SwiftUI
+
+/// Debug aid: `-snapshot <path>` saves the main window as PNG (mail first, then the calendar to `<path>-cal.png`),
+/// so a build can be checked without bringing the window to the front.
+@MainActor
+enum Snapshot {
+    static func scheduleIfAsked(_ model: AppModel) {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-snapshot"), i + 1 < args.count else { return }
+        let path = args[i + 1]
+        if args.contains("-onboarding") {
+            // Each onboarding step, drawn in its own window: a sheet is not drawn while the app runs in the background.
+            Task {
+                try? await Task.sleep(for: .seconds(1))
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 560), styleMask: [.titled], backing: .buffered, defer: false)
+                window.contentView = NSHostingView(rootView: OnboardingView().environment(model))
+                for step in OnboardingStep.allCases {
+                    model.onboardingStep = step
+                    try? await Task.sleep(for: .seconds(1.2))
+                    guard let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(path)-\(step).png"))
+                }
+            }
+            return
+        }
+        if args.contains("-series") {
+            // Mail view at several moments, to watch something change (the incoming queue).
+            Task {
+                for (n, wait) in [0.8, 2.2, 4.5, 8.5].enumerated() {
+                    try? await Task.sleep(for: .seconds(n == 0 ? wait : wait - [0.8, 2.2, 4.5, 8.5][n - 1]))
+                    save(to: "\(path)-\(n + 1).png")
+                }
+            }
+            return
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            save(to: path + ".png")
+            model.view = .calendar
+            try? await Task.sleep(for: .seconds(1.5))
+            save(to: path + "-cal.png")
+            model.view = .mail
+        }
+    }
+
+    /// `-snapshotSettings <path>` opens Settings and saves every tab, title bar and toolbar included.
+    static func scheduleSettingsIfAsked(_ open: OpenSettingsAction) {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-snapshotSettings"), i + 1 < args.count else { return }
+        let path = args[i + 1]
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            open()
+            for tab in ["general", "accounts", "signatures", "claude", "usage", "rules", "advanced"] {
+                UserDefaults.standard.set(tab, forKey: "settingsTab")
+                try? await Task.sleep(for: .seconds(0.9))
+                guard let window = NSApp.windows.first(where: { $0.isVisible && $0.identifier?.rawValue.localizedCaseInsensitiveContains("settings") == true }),
+                      let frame = window.contentView?.superview,
+                      let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { continue }
+                frame.cacheDisplay(in: frame.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(path)-\(tab).png"))
+            }
+            UserDefaults.standard.set("general", forKey: "settingsTab")
+        }
+    }
+
+    private static func save(to path: String) {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.frame.width > 600 }), let view = window.contentView,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+    }
+}

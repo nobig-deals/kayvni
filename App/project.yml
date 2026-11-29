@@ -1,0 +1,44 @@
+name: Kayvni
+options:
+  bundleIdPrefix: deals.nobig
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+packages:
+  kayvni:
+    path: ..
+targets:
+  Kayvni:
+    type: application
+    platform: macOS
+    sources: [Sources, Resources]
+    entitlements:
+      path: Kayvni.entitlements
+      properties:
+        com.apple.security.device.audio-input: true
+    dependencies:
+      - package: kayvni
+        product: NodCore
+      - package: kayvni
+        product: NodAI
+      - package: kayvni
+        product: NodSync
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: deals.nobig.kayvni
+        PRODUCT_NAME: Kayvni
+        SWIFT_VERSION: "6.0"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        INFOPLIST_KEY_CFBundleDisplayName: Kayvni
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Mikrofon slouží k nadiktování nové události.
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Nadiktovaná věta se převede na text, ze kterého vznikne návrh události.
+        ENABLE_HARDENED_RUNTIME: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Manual
+        # Developer ID of no big deals s.r.o.: a stable signature keeps Keychain items and the login item working across builds.
+        CODE_SIGN_IDENTITY: "Developer ID Application"
+        DEVELOPMENT_TEAM: 2SYWDE59TA
+        OTHER_CODE_SIGN_FLAGS: "--timestamp"

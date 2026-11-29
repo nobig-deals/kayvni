@@ -1,0 +1,704 @@
+import Foundation
+import GRDB
+
+/// The local mail database. All reads and writes of the app go through here.
+public final class Store: Sendable {
+    public let db: any DatabaseWriter
+
+    /// Opens (and migrates) the database file.
+    public init(path: String) throws {
+        var config = Configuration()
+        config.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA synchronous = NORMAL")
+            try db.execute(sql: "PRAGMA cache_size = -65536")
+            try db.execute(sql: "PRAGMA mmap_size = 1073741824")
+        }
+        db = try DatabasePool(path: path, configuration: config)
+        try Schema.migrator.migrate(db)
+    }
+
+    /// In-memory database for tests.
+    public init() throws {
+        db = try DatabaseQueue()
+        try Schema.migrator.migrate(db)
+    }
+
+    // MARK: Accounts
+
+    @discardableResult
+    public func addAccount(_ account: Account) throws -> Account {
+        try db.write { db in var a = account; try a.insert(db); return a }
+    }
+
+    /// Removes an account with all its mail, including the full-text index entries.
+    public func removeAccount(_ id: Int64) throws {
+        try db.write { db in
+            try db.execute(sql: "DELETE FROM message_fts WHERE rowid IN (SELECT id FROM message WHERE accountId = ?)", arguments: [id])
+            try db.execute(sql: "DELETE FROM account WHERE id = ?", arguments: [id])
+        }
+    }
+
+    public func accounts() throws -> [Account] {
+        try db.read { try Account.order(sql: "id").fetchAll($0) }
+    }
+
+    // MARK: Ingest
+
+    public struct IngestResult: Sendable, Equatable {
+        public var inserted = 0
+        public var updated = 0
+        public var queuedForTriage = 0
+    }
+
+    /// Stores a batch of messages from a provider. Safe to call again with the same messages:
+    /// known ones only get their flags refreshed.
+    ///
+    /// Threads that received a new inbound message dated at or after `triageSince` are queued
+    /// for Claude. Older mail is stored and searchable but never sent to the model, which is
+    /// what keeps an archive of hundreds of thousands of messages affordable.
+    @discardableResult
+    public func ingest(_ batch: [IncomingMessage], triageSince: Int64 = .max) throws -> IngestResult {
+        try db.write { db in
+            let upsertThread = try db.cachedStatement(sql: """
+                INSERT INTO thread(accountId, providerThreadId, subject) VALUES (?, ?, ?)
+                ON CONFLICT(accountId, providerThreadId) DO UPDATE SET subject = thread.subject
+                RETURNING id
+                """)
+            let insertMessage = try db.cachedStatement(sql: """
+                INSERT INTO message(accountId, threadId, providerId, messageIdHeader, date, fromName, fromAddr,
+                                    recipients, subject, snippet, flags, size)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(accountId, providerId) DO NOTHING
+                RETURNING id
+                """)
+            let updateFlags = try db.cachedStatement(sql: "UPDATE message SET flags = ? WHERE accountId = ? AND providerId = ?")
+            let insertBody = try db.cachedStatement(sql: "INSERT INTO message_body(messageId, text, html) VALUES (?, ?, ?)")
+            let insertFTS = try db.cachedStatement(sql: "INSERT INTO message_fts(rowid, subject, sender, body) VALUES (?, ?, ?, ?)")
+            let rule = try db.cachedStatement(sql: "SELECT category FROM sender_rule WHERE address = ?")
+            var ruled: [Int64: MailCategory] = [:]
+            var hinted: [Int64: MailCategory] = [:]
+
+            var result = IngestResult()
+            var touched: [Int64: Bool] = [:]   // threadId -> still in inbox
+            var toTriage = Set<Int64>()
+
+            for m in batch {
+                guard let threadId = try Int64.fetchOne(upsertThread, arguments: [m.accountId, m.providerThreadId, m.subject]) else { continue }
+                let recipients = m.recipients.joined(separator: ", ")
+                let newId = try Int64.fetchOne(insertMessage, arguments: [
+                    m.accountId, threadId, m.providerId, m.messageIdHeader, m.date, m.fromName, m.fromAddr,
+                    recipients, m.subject, m.snippet, m.flags.rawValue, m.size,
+                ])
+                touched[threadId] = (touched[threadId] ?? false) || m.inInbox
+                if let hint = m.hint, !m.flags.contains(.sent) { hinted[threadId] = hint }
+                guard let messageId = newId else {
+                    try updateFlags.execute(arguments: [m.flags.rawValue, m.accountId, m.providerId])
+                    result.updated += 1
+                    continue
+                }
+                result.inserted += 1
+                if !m.bodyText.isEmpty || m.bodyHTML != nil {
+                    try insertBody.execute(arguments: [messageId, m.bodyText, m.bodyHTML])
+                }
+                try insertFTS.execute(arguments: [messageId, m.subject, "\(m.fromName) \(m.fromAddr)", m.bodyText])
+                if !m.flags.contains(.sent), let c = try String.fetchOne(rule, arguments: [m.fromAddr.lowercased()]).flatMap(MailCategory.init(rawValue:)) {
+                    ruled[threadId] = c
+                }
+                if m.date >= triageSince, m.inInbox, !m.flags.contains(.draft) { toTriage.insert(threadId) }
+            }
+
+            let refresh = try db.cachedStatement(sql: """
+                UPDATE thread SET
+                  lastDate = (SELECT MAX(date) FROM message WHERE threadId = thread.id),
+                  messageCount = (SELECT COUNT(*) FROM message WHERE threadId = thread.id),
+                  unreadCount = (SELECT COUNT(*) FROM message WHERE threadId = thread.id AND flags & 1),
+                  snippet = (SELECT snippet FROM message WHERE threadId = thread.id ORDER BY date DESC LIMIT 1),
+                  participants = (SELECT group_concat(n, ', ') FROM (
+                      SELECT DISTINCT CASE WHEN fromName != '' THEN fromName ELSE fromAddr END AS n
+                      FROM message WHERE threadId = thread.id LIMIT 4)),
+                  inInbox = ?
+                WHERE id = ?
+                """)
+            for (threadId, inInbox) in touched { try refresh.execute(arguments: [inInbox, threadId]) }
+            for (threadId, category) in hinted {
+                try db.execute(sql: "UPDATE thread SET category = ? WHERE id = ? AND categoryByUser = 0", arguments: [category.rawValue, threadId])
+                if category.skipsTriage { toTriage.remove(threadId) }
+            }
+            for (threadId, category) in ruled {
+                try db.execute(sql: "UPDATE thread SET category = ?, categoryByUser = 1 WHERE id = ?", arguments: [category.rawValue, threadId])
+                if category.skipsTriage { toTriage.remove(threadId) }
+            }
+
+            let enqueue = try db.cachedStatement(sql: """
+                INSERT INTO ai_job(kind, threadId, priority) VALUES ('triage', ?, 0)
+                ON CONFLICT(kind, threadId) DO UPDATE SET status = 'pending', attempts = 0, runAfter = 0, error = NULL
+                """)
+            for threadId in toTriage { try enqueue.execute(arguments: [threadId]) }
+            result.queuedForTriage = toTriage.count
+            return result
+        }
+    }
+
+    // MARK: Lists
+
+    private static let threadColumns = """
+        t.id, t.accountId, t.subject, t.snippet, t.participants, t.lastDate, t.messageCount, t.unreadCount,
+        t.state, t.topic, t.category, t.trashed, g.chip, g.gist, CASE WHEN g.actedAt IS NULL THEN g.proposal END AS proposal, g.actedAt,
+        j.status AS jobStatus, j.error AS jobError
+        """
+    private static let joins = "LEFT JOIN triage g ON g.threadId = t.id LEFT JOIN ai_job j ON j.threadId = t.id AND j.kind = 'triage'"
+
+    /// One page of a thread list, newest first. Pass the last row's cursor to get the next page.
+    public func threads(_ filter: ThreadFilter = .init(), after cursor: ThreadCursor? = nil, limit: Int = 60) throws -> [ThreadRow] {
+        var conditions: [String] = []
+        var args: [(any DatabaseValueConvertible)?] = []
+        if let a = filter.accountId { conditions.append("t.accountId = ?"); args.append(a) }
+        if let s = filter.state { conditions.append("t.state = ?"); args.append(s.rawValue) }
+        if let p = filter.topic { conditions.append("t.topic = ?"); args.append(p) }
+        conditions.append(filter.trashed ? "t.trashed = 1" : "t.trashed = 0")
+        if let c = filter.category { conditions.append("t.category = ?"); args.append(c.rawValue) }
+        else if !filter.trashed { conditions.append("COALESCE(t.category, '') != 'spam'") }
+        if let c = cursor { conditions.append("(t.lastDate, t.id) < (?, ?)"); args.append(c.lastDate); args.append(c.id) }
+        args.append(limit)
+        if filter.queue {
+            // Start from the queue, which is small, rather than scanning every thread.
+            conditions.append("j.status IN ('pending', 'running', 'failed')")
+            let sql = """
+                SELECT \(Self.threadColumns) FROM ai_job j JOIN thread t ON t.id = j.threadId LEFT JOIN triage g ON g.threadId = t.id
+                WHERE j.kind = 'triage' AND \(conditions.joined(separator: " AND "))
+                ORDER BY t.lastDate DESC, t.id DESC LIMIT ?
+                """
+            return try db.read { try ThreadRow.fetchAll($0, sql: sql, arguments: StatementArguments(args)) }
+        }
+        let sql = """
+            SELECT \(Self.threadColumns) FROM thread t \(Self.joins)
+            WHERE \(conditions.joined(separator: " AND "))
+            ORDER BY t.lastDate DESC, t.id DESC LIMIT ?
+            """
+        return try db.read { try ThreadRow.fetchAll($0, sql: sql, arguments: StatementArguments(args)) }
+    }
+
+    public func thread(_ id: Int64) throws -> ThreadRow? {
+        try db.read {
+            try ThreadRow.fetchOne($0, sql: "SELECT \(Self.threadColumns) FROM thread t \(Self.joins) WHERE t.id = ?", arguments: [id])
+        }
+    }
+
+    /// How many open threads are in each state, for the sidebar.
+    public func stateCounts(accountId: Int64? = nil) throws -> [ThreadState: Int] {
+        try db.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT state, COUNT(*) AS n FROM thread
+                WHERE state IS NOT NULL AND state != 'done' AND trashed = 0 AND COALESCE(category, '') != 'spam'
+                  \(accountId == nil ? "" : "AND accountId = ?")
+                GROUP BY state
+                """, arguments: accountId.map { [$0] } ?? [])
+            var out: [ThreadState: Int] = [:]
+            for r in rows { if let s = ThreadState(rawValue: r["state"]) { out[s] = r["n"] } }
+            return out
+        }
+    }
+
+    /// Topics that still have open threads, most active first.
+    public func topics(accountId: Int64? = nil) throws -> [(name: String, open: Int)] {
+        try db.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT topic, COUNT(*) AS n FROM thread
+                WHERE topic IS NOT NULL AND state IS NOT NULL AND state != 'done' AND trashed = 0 AND COALESCE(category, '') != 'spam'
+                  \(accountId == nil ? "" : "AND accountId = ?")
+                GROUP BY topic ORDER BY n DESC, topic
+                """, arguments: accountId.map { [$0] } ?? []).map { (name: $0["topic"], open: $0["n"]) }
+        }
+    }
+
+    public func messages(inThread threadId: Int64) throws -> [MessageRow] {
+        try db.read {
+            try MessageRow.fetchAll($0, sql: """
+                SELECT m.id, m.threadId, m.date, m.fromName, m.fromAddr, m.recipients, m.subject, m.flags, b.text
+                FROM message m LEFT JOIN message_body b ON b.messageId = m.id
+                WHERE m.threadId = ? ORDER BY m.date
+                """, arguments: [threadId])
+        }
+    }
+
+    // MARK: Search
+
+    /// Full-text search over subject, sender and body. Returns threads, best match first.
+    public func search(_ text: String, accountId: Int64? = nil, limit: Int = 50) throws -> [ThreadRow] {
+        guard let match = Self.ftsQuery(text) else { return [] }
+        return try db.read {
+            try ThreadRow.fetchAll($0, sql: """
+                WITH hits AS (
+                  SELECT m.threadId AS threadId, MIN(f.rank) AS score
+                  FROM message_fts f JOIN message m ON m.id = f.rowid
+                  WHERE message_fts MATCH ? \(accountId == nil ? "" : "AND m.accountId = ?")
+                  GROUP BY m.threadId ORDER BY score LIMIT ?
+                )
+                SELECT \(Self.threadColumns) FROM hits h JOIN thread t ON t.id = h.threadId
+                \(Self.joins) WHERE t.trashed = 0 ORDER BY h.score
+                """, arguments: StatementArguments([match] + (accountId.map { [$0] } ?? []) + [limit]))
+        }
+    }
+
+    /// Turns what a person typed into an FTS5 query: every word must match, the last one as a prefix.
+    static func ftsQuery(_ text: String) -> String? {
+        let words = text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        guard !words.isEmpty else { return nil }
+        return words.enumerated().map { i, w in "\"\(w)\"" + (i == words.count - 1 ? "*" : "") }.joined(separator: " ")
+    }
+
+    // MARK: Triage
+
+    /// Saves Claude's conclusion and moves the thread into its state.
+    public func saveTriage(_ record: TriageRecord) throws {
+        try db.write { db in
+            try record.save(db)
+            try db.execute(sql: """
+                UPDATE thread SET state = ?, topic = ?,
+                  category = CASE WHEN categoryByUser = 1 THEN category ELSE COALESCE(?, category) END
+                WHERE id = ?
+                """, arguments: [record.state.rawValue, record.topic, record.category, record.threadId])
+            try db.execute(sql: "UPDATE ai_job SET status = 'done', error = NULL WHERE kind = 'triage' AND threadId = ?", arguments: [record.threadId])
+        }
+    }
+
+    public func triage(forThread id: Int64) throws -> TriageRecord? {
+        try db.read { try TriageRecord.fetchOne($0, key: id) }
+    }
+
+    /// Records that the user confirmed (or dismissed) the proposal and moves the thread on.
+    public func markActed(threadId: Int64, newState: ThreadState, chip: String? = nil) throws {
+        try db.write { db in
+            let now = Int64(Date().timeIntervalSince1970)
+            try db.execute(sql: "UPDATE triage SET actedAt = ?, state = ?, chip = COALESCE(?, chip) WHERE threadId = ?", arguments: [now, newState.rawValue, chip, threadId])
+            try db.execute(sql: "UPDATE thread SET state = ? WHERE id = ?", arguments: [newState.rawValue, threadId])
+        }
+    }
+
+    // MARK: Folders and the owner's changes
+
+    /// Unread threads per kind of mail, for the folder badges.
+    public func unreadByCategory(accountId: Int64? = nil) throws -> [MailCategory: Int] {
+        try db.read { db in
+            var out: [MailCategory: Int] = [:]
+            for r in try Row.fetchAll(db, sql: """
+                SELECT category, COUNT(*) AS n FROM thread
+                WHERE trashed = 0 AND unreadCount > 0 AND category IS NOT NULL \(accountId == nil ? "" : "AND accountId = ?")
+                GROUP BY category
+                """, arguments: accountId.map { [$0] } ?? []) {
+                if let c = MailCategory(rawValue: r["category"]) { out[c] = r["n"] }
+            }
+            return out
+        }
+    }
+
+    public func snapshot(_ threadId: Int64) throws -> ThreadSnapshot? {
+        try db.read { try ThreadSnapshot.fetchOne($0, sql: "SELECT id, state, category, categoryByUser, trashed, inInbox FROM thread WHERE id = ?", arguments: [threadId]) }
+    }
+
+    public func restore(_ s: ThreadSnapshot) throws {
+        try db.write {
+            try $0.execute(sql: "UPDATE thread SET state = ?, category = ?, categoryByUser = ?, trashed = ?, inInbox = ? WHERE id = ?",
+                           arguments: [s.state, s.category, s.categoryByUser, s.trashed, s.inInbox, s.id])
+        }
+    }
+
+    /// The owner moved a thread to another state.
+    public func setState(_ threadId: Int64, _ state: ThreadState) throws {
+        try db.write { db in
+            try db.execute(sql: "UPDATE thread SET state = ? WHERE id = ?", arguments: [state.rawValue, threadId])
+            try db.execute(sql: "UPDATE triage SET state = ? WHERE threadId = ?", arguments: [state.rawValue, threadId])
+        }
+    }
+
+    /// Files a thread under a kind of mail. `byUser` keeps later triage from changing it back.
+    public func setCategory(_ threadId: Int64, _ category: MailCategory?, byUser: Bool) throws {
+        try db.write { try $0.execute(sql: "UPDATE thread SET category = ?, categoryByUser = ? WHERE id = ?", arguments: [category?.rawValue, byUser, threadId]) }
+    }
+
+    /// Out of the inbox and done.
+    public func archive(_ threadId: Int64) throws {
+        try db.write { db in
+            let now = Int64(Date().timeIntervalSince1970)
+            try db.execute(sql: "UPDATE thread SET inInbox = 0, state = 'done' WHERE id = ?", arguments: [threadId])
+            try db.execute(sql: "UPDATE triage SET state = 'done', actedAt = COALESCE(actedAt, ?) WHERE threadId = ?", arguments: [now, threadId])
+        }
+    }
+
+    public func setTrashed(_ threadId: Int64, _ trashed: Bool) throws {
+        try db.write { try $0.execute(sql: "UPDATE thread SET trashed = ? WHERE id = ?", arguments: [trashed, threadId]) }
+    }
+
+    /// Read marks every message; unread marks only the newest, the way mail apps do.
+    public func setRead(_ threadId: Int64, _ read: Bool) throws {
+        try db.write { db in
+            if read {
+                try db.execute(sql: "UPDATE message SET flags = flags & ~1 WHERE threadId = ?", arguments: [threadId])
+            } else {
+                try db.execute(sql: "UPDATE message SET flags = flags | 1 WHERE id = (SELECT id FROM message WHERE threadId = ? ORDER BY date DESC LIMIT 1)", arguments: [threadId])
+            }
+            try db.execute(sql: "UPDATE thread SET unreadCount = (SELECT COUNT(*) FROM message WHERE threadId = thread.id AND flags & 1) WHERE id = ?", arguments: [threadId])
+        }
+    }
+
+    @discardableResult
+    public func addFeedback(_ feedback: Feedback) throws -> Feedback {
+        try db.write { db in var f = feedback; try f.insert(db); return f }
+    }
+
+    /// The owner's latest corrections, newest first.
+    public func corrections(limit: Int = 40) throws -> [Feedback] {
+        try db.read { try Feedback.fetchAll($0, sql: "SELECT * FROM feedback ORDER BY createdAt DESC, id DESC LIMIT ?", arguments: [limit]) }
+    }
+
+    /// Files all future mail from this address. Nil removes the rule.
+    public func setSenderRule(_ address: String, _ category: MailCategory?) throws {
+        try db.write { db in
+            if let category {
+                try db.execute(sql: "INSERT INTO sender_rule(address, category) VALUES (?, ?) ON CONFLICT(address) DO UPDATE SET category = excluded.category",
+                               arguments: [address.lowercased(), category.rawValue])
+            } else {
+                try db.execute(sql: "DELETE FROM sender_rule WHERE address = ?", arguments: [address.lowercased()])
+            }
+        }
+    }
+
+    /// Every "always file mail from this address" rule, by address.
+    public func senderRules() throws -> [(address: String, category: MailCategory)] {
+        try db.read { db in
+            try Row.fetchAll(db, sql: "SELECT address, category FROM sender_rule ORDER BY address").compactMap { row in
+                MailCategory(rawValue: row["category"]).map { (address: row["address"], category: $0) }
+            }
+        }
+    }
+
+    public func correctionCount() throws -> Int {
+        try db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM feedback") ?? 0 }
+    }
+
+    /// Forgets the owner's corrections; Claude's prompt no longer includes them.
+    public func clearCorrections() throws {
+        try db.write { try $0.execute(sql: "DELETE FROM feedback") }
+    }
+
+    /// Who the newest message not written by the owner came from.
+    public func lastSender(_ threadId: Int64) throws -> (name: String, address: String)? {
+        try db.read { db in
+            try Row.fetchOne(db, sql: "SELECT fromName, fromAddr FROM message WHERE threadId = ? AND (flags & 8) = 0 ORDER BY date DESC LIMIT 1", arguments: [threadId])
+                .map { (name: $0["fromName"], address: $0["fromAddr"]) }
+        }
+    }
+
+    // MARK: People
+
+    /// What the mail and the calendar say about one address. Uses the sender index, so it stays fast
+    /// with hundreds of thousands of messages.
+    public func contactProfile(_ address: String, now: Int64 = Int64(Date().timeIntervalSince1970)) throws -> ContactProfile? {
+        let found: (ContactProfile, [Int64])? = try db.read { db in
+            guard let head = try Row.fetchOne(db, sql: """
+                SELECT MAX(fromName) AS name, COUNT(*) AS n, MIN(date) AS first, MAX(date) AS last, group_concat(DISTINCT accountId) AS accounts
+                FROM message WHERE fromAddr = ? COLLATE NOCASE AND (flags & 8) = 0
+                """, arguments: [address]) else { return nil }
+            let received: Int = head["n"]
+            guard received > 0 else { return nil }
+            let threadIds = try Int64.fetchAll(db, sql: "SELECT DISTINCT threadId FROM message WHERE fromAddr = ? COLLATE NOCASE AND (flags & 8) = 0", arguments: [address])
+            let list = threadIds.map(String.init).joined(separator: ",")
+            let sent = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM message WHERE threadId IN (\(list)) AND (flags & 8) != 0") ?? 0
+            let open = try ThreadRow.fetchAll(db, sql: """
+                SELECT \(Self.threadColumns) FROM thread t \(Self.joins)
+                WHERE t.id IN (\(list)) AND t.trashed = 0 AND t.state IN ('me', 'them') ORDER BY t.lastDate DESC LIMIT 5
+                """)
+            let topics = try String.fetchAll(db, sql: """
+                SELECT topic FROM thread WHERE id IN (\(list)) AND topic IS NOT NULL GROUP BY topic ORDER BY COUNT(*) DESC, MAX(lastDate) DESC LIMIT 4
+                """)
+            let eventIds = try Int64.fetchAll(db, sql: """
+                SELECT * FROM (SELECT e.id FROM event e JOIN event_attendee a ON a.eventId = e.id
+                               WHERE a.email = ? COLLATE NOCASE AND e.deleted = 0 AND e.end >= ? ORDER BY e.start LIMIT 3)
+                UNION ALL
+                SELECT * FROM (SELECT e.id FROM event e JOIN event_attendee a ON a.eventId = e.id
+                               WHERE a.email = ? COLLATE NOCASE AND e.deleted = 0 AND e.end < ? ORDER BY e.start DESC LIMIT 1)
+                """, arguments: [address, now, address, now])
+            let note = try ContactNote.fetchOne(db, key: address.lowercased())
+            let accounts = ((head["accounts"] as String?) ?? "").split(separator: ",").compactMap { Int64($0) }
+            let profile = ContactProfile(name: head["name"] ?? address, email: address.lowercased(), received: received, sent: sent,
+                                         first: head["first"], last: head["last"], accountIds: accounts, open: open, topics: topics,
+                                         events: [], note: note)
+            return (profile, eventIds)
+        }
+        guard var (profile, ids) = found else { return nil }
+        if !ids.isEmpty {
+            let all = try events(from: 0, to: .max)
+            profile.events = ids.compactMap { id in all.first { $0.id == id } }
+        }
+        profile.stats = try contactStats(address, now: now)
+        return profile
+    }
+
+    /// Frequency, reply times, who starts, when they write, ty or vy, phone, mood and colleagues.
+    public func contactStats(_ address: String, now: Int64 = Int64(Date().timeIntervalSince1970)) throws -> ContactStats {
+        try db.read { db in
+            var s = ContactStats()
+            let threadIds = try Int64.fetchAll(db, sql: "SELECT DISTINCT threadId FROM message WHERE fromAddr = ? COLLATE NOCASE AND (flags & 8) = 0", arguments: [address])
+            guard !threadIds.isEmpty else { return s }
+            let list = threadIds.map(String.init).joined(separator: ",")
+            // At most the latest 2,000 messages: enough for every figure here, cheap for a very busy sender.
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT m.threadId, m.date, m.flags, m.fromAddr, b.text FROM message m LEFT JOIN message_body b ON b.messageId = m.id
+                WHERE m.threadId IN (\(list)) ORDER BY m.date DESC LIMIT 2000
+                """)
+            let me = address.lowercased()
+            struct M { var thread: Int64; var date: Int64; var owner: Bool; var theirs: Bool; var text: String }
+            let messages = rows.map { r -> M in
+                let flags: Int = r["flags"]
+                let from: String = r["fromAddr"]
+                return M(thread: r["threadId"], date: r["date"], owner: flags & MessageFlags.sent.rawValue != 0,
+                         theirs: from.lowercased() == me, text: r["text"] ?? "")
+            }
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = .current
+            let nowDate = Date(timeIntervalSince1970: TimeInterval(now))
+            let thisMonth = cal.dateComponents([.year, .month], from: nowDate)
+            var weekdays: [Int: Int] = [:], hours: [Int: Int] = [:]
+            for m in messages {
+                let d = Date(timeIntervalSince1970: TimeInterval(m.date))
+                let c = cal.dateComponents([.year, .month, .weekday, .hour], from: d)
+                let back = ((thisMonth.year ?? 0) - (c.year ?? 0)) * 12 + ((thisMonth.month ?? 0) - (c.month ?? 0))
+                if (0..<12).contains(back) { s.monthly[11 - back] += 1 }
+                if m.theirs {
+                    weekdays[((c.weekday ?? 1) + 5) % 7 + 1, default: 0] += 1
+                    hours[c.hour ?? 0, default: 0] += 1
+                    s.lastFromThem = max(s.lastFromThem ?? 0, m.date)
+                }
+                if m.owner { s.lastFromYou = max(s.lastFromYou ?? 0, m.date) }
+            }
+            s.usualWeekday = weekdays.max { $0.value < $1.value }?.key
+            s.usualHour = hours.max { $0.value < $1.value }?.key
+            let byThread = Dictionary(grouping: messages.filter { $0.owner || $0.theirs }, by: \.thread)
+            for (_, ms) in byThread {
+                guard let first = ms.min(by: { $0.date < $1.date }) else { continue }
+                if first.owner { s.startedByYou += 1 } else { s.startedByThem += 1 }
+            }
+            let times = People.replyTimes(byThread.values.map { $0.map { (date: $0.date, fromOwner: $0.owner) } })
+            s.theirReply = times.theirs
+            s.yourReply = times.yours
+            s.phone = messages.filter(\.theirs).prefix(30).lazy.compactMap { People.phone(in: $0.text) }.first
+            s.formality = Formality.read(messages.filter { $0.owner || $0.theirs }.prefix(40).map { (text: $0.text, fromOwner: $0.owner) })
+            s.tones = try String.fetchAll(db, sql: """
+                SELECT g.tone FROM triage g JOIN thread t ON t.id = g.threadId
+                WHERE g.threadId IN (\(list)) AND g.tone IS NOT NULL ORDER BY t.lastDate DESC LIMIT 8
+                """).reversed().compactMap(Tone.init(rawValue:))
+            if let domain = People.domain(of: address) {
+                s.domain = domain
+                s.colleagues = try Contact.fetchAll(db, sql: """
+                    SELECT MAX(fromName) AS name, lower(fromAddr) AS email, COUNT(*) AS messages FROM message
+                    WHERE fromDomain = ? AND fromAddr != ? COLLATE NOCASE AND (flags & 8) = 0
+                    GROUP BY lower(fromAddr) ORDER BY messages DESC LIMIT 5
+                    """, arguments: [domain, address])
+            }
+            return s
+        }
+    }
+
+    /// The latest messages to and from a person, as material for Claude's summary.
+    public func personMessages(_ address: String, limit: Int = 15) throws -> [PersonMessage] {
+        try db.read { db in
+            try PersonMessage.fetchAll(db, sql: """
+                SELECT m.date, m.fromName, m.fromAddr, m.subject, m.flags, b.text FROM message m LEFT JOIN message_body b ON b.messageId = m.id
+                WHERE m.threadId IN (SELECT DISTINCT threadId FROM message WHERE fromAddr = ? COLLATE NOCASE)
+                ORDER BY m.date DESC LIMIT ?
+                """, arguments: [address, limit])
+        }
+    }
+
+    public func clearContactNotes() throws {
+        _ = try db.write { try ContactNote.deleteAll($0) }
+    }
+
+    /// Removes notes about addresses ending with `suffix`, such as the demo's ".example" people.
+    public func clearContactNotes(emailSuffix suffix: String) throws {
+        try db.write { try $0.execute(sql: "DELETE FROM contact_note WHERE address LIKE ?", arguments: ["%" + suffix]) }
+    }
+
+    public func saveContactNote(_ note: ContactNote) throws {
+        try db.write { try note.save($0) }
+    }
+
+    // MARK: Calendar
+
+    /// Inserts or updates an event with its attendees and marks it as not yet synced.
+    @discardableResult
+    public func saveEvent(_ event: CalendarEvent) throws -> CalendarEvent {
+        try db.write { db in
+            var e = event
+            let args: StatementArguments = [e.accountId, e.providerId, e.title, e.start, e.end, e.location, e.latitude, e.longitude,
+                                            e.notes, e.video, e.videoURL, e.status, e.threadId]
+            if let id = e.id {
+                try db.execute(sql: """
+                    UPDATE event SET accountId = ?, providerId = ?, title = ?, start = ?, end = ?, location = ?, latitude = ?, longitude = ?,
+                                     notes = ?, video = ?, videoURL = ?, status = ?, threadId = ?, dirty = 1 WHERE id = ?
+                    """, arguments: args + [id])
+                try db.execute(sql: "DELETE FROM event_attendee WHERE eventId = ?", arguments: [id])
+            } else {
+                try db.execute(sql: """
+                    INSERT INTO event(accountId, providerId, title, start, end, location, latitude, longitude, notes, video, videoURL, status, threadId)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, arguments: args)
+                e.id = db.lastInsertedRowID
+            }
+            for (i, a) in e.attendees.enumerated() {
+                try db.execute(sql: "INSERT INTO event_attendee(eventId, position, name, email, response) VALUES (?, ?, ?, ?, ?)",
+                               arguments: [e.id, i, a.name, a.email, a.response])
+            }
+            return e
+        }
+    }
+
+    /// Deletes an event. One that already exists at the provider is kept as a tombstone until the deletion is synced.
+    public func deleteEvent(_ id: Int64) throws {
+        try db.write { db in
+            try db.execute(sql: "UPDATE event SET deleted = 1, dirty = 1 WHERE id = ? AND providerId IS NOT NULL", arguments: [id])
+            try db.execute(sql: "DELETE FROM event WHERE id = ? AND providerId IS NULL", arguments: [id])
+        }
+    }
+
+    /// Events that overlap the given time range, earliest first.
+    public func events(from: Int64, to: Int64, accountId: Int64? = nil) throws -> [CalendarEvent] {
+        try db.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT * FROM event WHERE deleted = 0 AND start < ? AND end > ? \(accountId == nil ? "" : "AND accountId = ?")
+                ORDER BY start, id
+                """, arguments: StatementArguments([to, from] + (accountId.map { [$0] } ?? [])))
+            return try Self.events(rows, db)
+        }
+    }
+
+    /// Events added from this conversation's proposal, earliest first.
+    public func events(forThread threadId: Int64) throws -> [CalendarEvent] {
+        try db.read { db in
+            try Self.events(Row.fetchAll(db, sql: "SELECT * FROM event WHERE deleted = 0 AND threadId = ? ORDER BY start, id", arguments: [threadId]), db)
+        }
+    }
+
+    private static func events(_ rows: [Row], _ db: Database) throws -> [CalendarEvent] {
+            try rows.map { r in
+                let id: Int64 = r["id"]
+                let attendees = try Row.fetchAll(db, sql: "SELECT name, email, response FROM event_attendee WHERE eventId = ? ORDER BY position", arguments: [id])
+                    .map { Attendee(name: $0["name"], email: $0["email"], response: $0["response"]) }
+                return CalendarEvent(id: id, accountId: r["accountId"], providerId: r["providerId"], title: r["title"], start: r["start"], end: r["end"],
+                                     location: r["location"], latitude: r["latitude"], longitude: r["longitude"], notes: r["notes"],
+                                     video: r["video"], videoURL: r["videoURL"], status: r["status"], attendees: attendees, threadId: r["threadId"])
+            }
+    }
+
+    /// People the user gets mail from whose name or address contains `text`, most frequent first.
+    public func contacts(matching text: String, limit: Int = 8) throws -> [Contact] {
+        let pattern = "%" + text.replacingOccurrences(of: "%", with: "").replacingOccurrences(of: "_", with: "") + "%"
+        return try db.read {
+            try Contact.fetchAll($0, sql: """
+                SELECT MAX(fromName) AS name, lower(fromAddr) AS email, COUNT(*) AS messages FROM message
+                WHERE (flags & 8) = 0 AND fromAddr != '' AND (fromName LIKE ? OR fromAddr LIKE ?)
+                GROUP BY lower(fromAddr) ORDER BY messages DESC, name LIMIT ?
+                """, arguments: [pattern, pattern, limit])
+        }
+    }
+
+    // MARK: Writing mail
+
+    /// Inserts or updates a draft and stamps it with the current time.
+    @discardableResult
+    public func saveDraft(_ draft: Draft) throws -> Draft {
+        try db.write { db in
+            var d = draft
+            d.updatedAt = Int64(Date().timeIntervalSince1970)
+            try d.save(db)
+            return d
+        }
+    }
+
+    public func deleteDraft(_ id: Int64) throws {
+        _ = try db.write { try Draft.deleteOne($0, key: id) }
+    }
+
+    /// Drafts and queued messages, most recently touched first.
+    public func drafts(accountId: Int64? = nil) throws -> [Draft] {
+        try db.read {
+            try Draft.fetchAll($0, sql: "SELECT * FROM draft \(accountId == nil ? "" : "WHERE accountId = ?") ORDER BY updatedAt DESC, id DESC",
+                               arguments: accountId.map { [$0] } ?? [])
+        }
+    }
+
+    public func signature(accountId: Int64) throws -> String {
+        try db.read { try String.fetchOne($0, sql: "SELECT text FROM signature WHERE accountId = ?", arguments: [accountId]) ?? "" }
+    }
+
+    public func setSignature(_ text: String, accountId: Int64) throws {
+        try db.write {
+            try $0.execute(sql: "INSERT INTO signature(accountId, text) VALUES (?, ?) ON CONFLICT(accountId) DO UPDATE SET text = excluded.text", arguments: [accountId, text])
+        }
+    }
+
+    // MARK: Job queue
+
+    /// Takes up to `limit` pending triage jobs and marks them as running.
+    public func claimTriageJobs(limit: Int, now: Int64 = Int64(Date().timeIntervalSince1970)) throws -> [Int64] {
+        try db.write { db in
+            let ids = try Int64.fetchAll(db, sql: """
+                SELECT threadId FROM ai_job WHERE kind = 'triage' AND status = 'pending' AND runAfter <= ?
+                ORDER BY priority DESC, id DESC LIMIT ?
+                """, arguments: [now, limit])
+            for id in ids {
+                try db.execute(sql: "UPDATE ai_job SET status = 'running', attempts = attempts + 1 WHERE kind = 'triage' AND threadId = ?", arguments: [id])
+            }
+            return ids
+        }
+    }
+
+    /// Puts a job back after a failure. After `maxAttempts` it stays failed with the error text.
+    public func failTriageJob(threadId: Int64, error: String, retryAfter seconds: Int64, maxAttempts: Int = 5) throws {
+        try db.write { db in
+            let now = Int64(Date().timeIntervalSince1970)
+            try db.execute(sql: """
+                UPDATE ai_job SET status = CASE WHEN attempts >= ? THEN 'failed' ELSE 'pending' END, runAfter = ?, error = ?
+                WHERE kind = 'triage' AND threadId = ?
+                """, arguments: [maxAttempts, now + seconds, error, threadId])
+        }
+    }
+
+    /// Queue sizes by status ("pending", "running", "failed"), for the Incoming folder.
+    public func queueCounts(accountId: Int64? = nil) throws -> [String: Int] {
+        try db.read { db in
+            var out: [String: Int] = [:]
+            for r in try Row.fetchAll(db, sql: """
+                SELECT j.status, COUNT(*) AS n FROM ai_job j JOIN thread t ON t.id = j.threadId
+                WHERE j.kind = 'triage' AND j.status IN ('pending', 'running', 'failed') AND t.trashed = 0
+                  \(accountId == nil ? "" : "AND t.accountId = ?")
+                GROUP BY j.status
+                """, arguments: accountId.map { [$0] } ?? []) { out[r["status"]] = r["n"] }
+            return out
+        }
+    }
+
+    /// Puts a thread in front of Claude's queue: a failed one again, or an old one that was never sent.
+    public func enqueueTriage(_ threadId: Int64) throws {
+        try db.write {
+            try $0.execute(sql: """
+                INSERT INTO ai_job(kind, threadId, priority) VALUES ('triage', ?, 10)
+                ON CONFLICT(kind, threadId) DO UPDATE SET status = 'pending', attempts = 0, runAfter = 0, error = NULL, priority = 10
+                """, arguments: [threadId])
+        }
+    }
+
+    /// Jobs left as running by a run that did not finish (the app quit mid-call) go back to the queue.
+    public func requeueInterrupted() throws {
+        try db.write { try $0.execute(sql: "UPDATE ai_job SET status = 'pending' WHERE status = 'running'") }
+    }
+
+    public func threadId(accountId: Int64, providerThreadId: String) throws -> Int64? {
+        try db.read { try Int64.fetchOne($0, sql: "SELECT id FROM thread WHERE accountId = ? AND providerThreadId = ?", arguments: [accountId, providerThreadId]) }
+    }
+
+    public func pendingTriageCount() throws -> Int {
+        try db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM ai_job WHERE kind = 'triage' AND status IN ('pending', 'running')") ?? 0 }
+    }
+}
+

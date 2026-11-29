@@ -1,0 +1,246 @@
+import GRDB
+
+/// Database schema. Every change is a new migration; released migrations are never edited.
+enum Schema {
+    static var migrator: DatabaseMigrator {
+        var m = DatabaseMigrator()
+        m.registerMigration("v1") { db in
+            try db.execute(sql: """
+            CREATE TABLE account(
+              id INTEGER PRIMARY KEY,
+              kind TEXT NOT NULL,
+              email TEXT NOT NULL UNIQUE,
+              name TEXT NOT NULL,
+              color TEXT NOT NULL,
+              syncState BLOB,
+              createdAt INTEGER NOT NULL
+            );
+
+            -- One row per conversation. The list views read only this table,
+            -- so it stays narrow and every list has an index that matches its order.
+            CREATE TABLE thread(
+              id INTEGER PRIMARY KEY,
+              accountId INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+              providerThreadId TEXT NOT NULL,
+              subject TEXT NOT NULL DEFAULT '',
+              snippet TEXT NOT NULL DEFAULT '',
+              participants TEXT NOT NULL DEFAULT '',
+              lastDate INTEGER NOT NULL DEFAULT 0,
+              messageCount INTEGER NOT NULL DEFAULT 0,
+              unreadCount INTEGER NOT NULL DEFAULT 0,
+              inInbox INTEGER NOT NULL DEFAULT 1,
+              state TEXT,
+              topic TEXT,
+              UNIQUE(accountId, providerThreadId)
+            );
+            CREATE INDEX thread_recent ON thread(lastDate DESC, id DESC);
+            CREATE INDEX thread_account_recent ON thread(accountId, lastDate DESC, id DESC);
+            CREATE INDEX thread_state ON thread(state, lastDate DESC, id DESC) WHERE state IS NOT NULL;
+            CREATE INDEX thread_topic ON thread(topic, lastDate DESC, id DESC) WHERE topic IS NOT NULL;
+
+            CREATE TABLE message(
+              id INTEGER PRIMARY KEY,
+              accountId INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+              threadId INTEGER NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+              providerId TEXT NOT NULL,
+              messageIdHeader TEXT,
+              date INTEGER NOT NULL,
+              fromName TEXT NOT NULL DEFAULT '',
+              fromAddr TEXT NOT NULL DEFAULT '',
+              recipients TEXT NOT NULL DEFAULT '',
+              subject TEXT NOT NULL DEFAULT '',
+              snippet TEXT NOT NULL DEFAULT '',
+              flags INTEGER NOT NULL DEFAULT 0,
+              size INTEGER NOT NULL DEFAULT 0,
+              UNIQUE(accountId, providerId)
+            );
+            CREATE INDEX message_thread ON message(threadId, date);
+
+            -- Bodies live apart from the header rows so scans of `message` stay fast.
+            CREATE TABLE message_body(
+              messageId INTEGER PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE,
+              text TEXT NOT NULL,
+              html BLOB
+            );
+
+            -- Full-text index. Contentless: the text is not stored a second time.
+            -- remove_diacritics lets "nabidka" find "nabídka".
+            CREATE VIRTUAL TABLE message_fts USING fts5(
+              subject, sender, body,
+              content='', contentless_delete=1,
+              tokenize="unicode61 remove_diacritics 2"
+            );
+            CREATE TRIGGER message_fts_delete AFTER DELETE ON message BEGIN
+              DELETE FROM message_fts WHERE rowid = old.id;
+            END;
+
+            -- What Claude concluded about a thread. inputHash tells whether the thread
+            -- changed since; promptVersion lets a prompt change invalidate old results.
+            CREATE TABLE triage(
+              threadId INTEGER PRIMARY KEY REFERENCES thread(id) ON DELETE CASCADE,
+              state TEXT NOT NULL,
+              chip TEXT NOT NULL,
+              gist TEXT NOT NULL,
+              points TEXT NOT NULL,
+              proposal TEXT,
+              topic TEXT,
+              model TEXT NOT NULL,
+              promptVersion INTEGER NOT NULL,
+              inputHash TEXT NOT NULL,
+              createdAt INTEGER NOT NULL,
+              actedAt INTEGER,
+              inputTokens INTEGER NOT NULL DEFAULT 0,
+              outputTokens INTEGER NOT NULL DEFAULT 0
+            );
+
+            -- Durable work queue for Claude calls, so a quit or a rate limit loses nothing.
+            CREATE TABLE ai_job(
+              id INTEGER PRIMARY KEY,
+              kind TEXT NOT NULL,
+              threadId INTEGER NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+              priority INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT 'pending',
+              attempts INTEGER NOT NULL DEFAULT 0,
+              runAfter INTEGER NOT NULL DEFAULT 0,
+              error TEXT,
+              UNIQUE(kind, threadId)
+            );
+            CREATE INDEX ai_job_next ON ai_job(status, priority DESC, runAfter);
+            """)
+        }
+        m.registerMigration("v2-calendar") { db in
+            try db.execute(sql: """
+            -- Calendar events. `dirty` and `deleted` mark what still has to reach the provider.
+            CREATE TABLE event(
+              id INTEGER PRIMARY KEY,
+              accountId INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+              providerId TEXT,
+              title TEXT NOT NULL,
+              start INTEGER NOT NULL,
+              end INTEGER NOT NULL,
+              location TEXT NOT NULL DEFAULT '',
+              latitude REAL,
+              longitude REAL,
+              notes TEXT NOT NULL DEFAULT '',
+              video TEXT NOT NULL DEFAULT '',
+              videoURL TEXT,
+              status TEXT NOT NULL DEFAULT 'confirmed',
+              dirty INTEGER NOT NULL DEFAULT 1,
+              deleted INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX event_time ON event(start, end);
+            CREATE TABLE event_attendee(
+              eventId INTEGER NOT NULL REFERENCES event(id) ON DELETE CASCADE,
+              position INTEGER NOT NULL,
+              name TEXT NOT NULL,
+              email TEXT NOT NULL DEFAULT '',
+              response TEXT NOT NULL DEFAULT 'pending',
+              PRIMARY KEY(eventId, position)
+            ) WITHOUT ROWID;
+            """)
+        }
+        m.registerMigration("v3-compose") { db in
+            try db.execute(sql: """
+            -- Messages the user is writing. 'queued' ones wait to be sent by the account's provider.
+            CREATE TABLE draft(
+              id INTEGER PRIMARY KEY,
+              accountId INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+              recipients TEXT NOT NULL DEFAULT '',
+              cc TEXT NOT NULL DEFAULT '',
+              subject TEXT NOT NULL DEFAULT '',
+              body TEXT NOT NULL DEFAULT '',
+              replyToThreadId INTEGER REFERENCES thread(id) ON DELETE SET NULL,
+              state TEXT NOT NULL DEFAULT 'draft',
+              updatedAt INTEGER NOT NULL
+            );
+            CREATE TABLE signature(
+              accountId INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+              text TEXT NOT NULL
+            );
+            """)
+        }
+        m.registerMigration("v4-folders-feedback") { db in
+            try db.execute(sql: """
+            -- What kind of mail a thread is, beside where it stands. categoryByUser keeps a choice the
+            -- owner made from being overwritten by the next triage.
+            ALTER TABLE thread ADD COLUMN category TEXT;
+            ALTER TABLE thread ADD COLUMN categoryByUser INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE thread ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX thread_category ON thread(category, lastDate DESC, id DESC) WHERE category IS NOT NULL;
+            ALTER TABLE triage ADD COLUMN category TEXT;
+
+            -- Every time the owner corrects Claude's sorting. Recent ones go into the triage prompt.
+            CREATE TABLE feedback(
+              id INTEGER PRIMARY KEY,
+              threadId INTEGER REFERENCES thread(id) ON DELETE SET NULL,
+              sender TEXT NOT NULL,
+              subject TEXT NOT NULL,
+              aiState TEXT,
+              aiCategory TEXT,
+              userState TEXT,
+              userCategory TEXT,
+              note TEXT NOT NULL DEFAULT '',
+              createdAt INTEGER NOT NULL
+            );
+            -- "All mail from this sender is spam / a newsletter": applied locally, without asking Claude.
+            CREATE TABLE sender_rule(
+              address TEXT PRIMARY KEY,
+              category TEXT NOT NULL
+            ) WITHOUT ROWID;
+            """)
+        }
+        m.registerMigration("v5-contacts") { db in
+            try db.execute(sql: """
+            CREATE INDEX message_from ON message(fromAddr COLLATE NOCASE, date);
+            -- What Claude wrote about a person, and from how many of their messages.
+            CREATE TABLE contact_note(
+              address TEXT PRIMARY KEY,
+              summary TEXT NOT NULL,
+              facts TEXT NOT NULL,
+              messageCount INTEGER NOT NULL,
+              model TEXT NOT NULL,
+              createdAt INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            """)
+        }
+        m.registerMigration("v6-people-tone") { db in
+            try db.execute(sql: """
+            -- Mood of the latest message from the other side, as Claude read it.
+            ALTER TABLE triage ADD COLUMN tone TEXT;
+            ALTER TABLE contact_note ADD COLUMN company TEXT NOT NULL DEFAULT '';
+            ALTER TABLE contact_note ADD COLUMN role TEXT NOT NULL DEFAULT '';
+            ALTER TABLE contact_note ADD COLUMN formality TEXT NOT NULL DEFAULT '';
+            ALTER TABLE contact_note ADD COLUMN sentiment TEXT NOT NULL DEFAULT '';
+            ALTER TABLE contact_note ADD COLUMN sentimentNote TEXT NOT NULL DEFAULT '';
+            -- Lets "other people from the same company" use an index instead of scanning every message.
+            ALTER TABLE message ADD COLUMN fromDomain TEXT GENERATED ALWAYS AS (lower(substr(fromAddr, instr(fromAddr, '@') + 1))) VIRTUAL;
+            CREATE INDEX message_domain ON message(fromDomain);
+            """)
+        }
+        m.registerMigration("v7-usage") { db in
+            try db.execute(sql: """
+            -- One row per billed Claude API call. cost is USD at the price when it was made, NULL for an unknown model.
+            CREATE TABLE api_usage(
+              id INTEGER PRIMARY KEY,
+              date INTEGER NOT NULL,
+              model TEXT NOT NULL,
+              purpose TEXT NOT NULL,
+              inputTokens INTEGER NOT NULL,
+              outputTokens INTEGER NOT NULL,
+              cacheWriteTokens INTEGER NOT NULL,
+              cacheReadTokens INTEGER NOT NULL,
+              cost REAL
+            );
+            CREATE INDEX api_usage_date ON api_usage(date);
+            """)
+        }
+        m.registerMigration("v8-event-source") { db in
+            try db.execute(sql: """
+            -- Which conversation an event was added from, so the mail can show what its confirmation created.
+            ALTER TABLE event ADD COLUMN threadId INTEGER REFERENCES thread(id) ON DELETE SET NULL;
+            CREATE INDEX event_thread ON event(threadId) WHERE threadId IS NOT NULL;
+            """)
+        }
+        return m
+    }
+}

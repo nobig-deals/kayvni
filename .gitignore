@@ -1,0 +1,19 @@
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+xcuserdata/
+.DS_Store
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Local only: prototype, research and reports stay off the public repo.
+prototype/
+research_notes/
+reports/
+App/build/
+*.p8
+*.p12
+client_secret*.json
+.env*

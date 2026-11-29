@@ -1,0 +1,214 @@
+import AppKit
+import NodCore
+import NodSync
+import SwiftUI
+
+/// Google accounts in the app: sign-in, the regular sync of mail and calendars, and sending changes back.
+/// Mail is checked every minute and calendars every five; local changes go out right away.
+@MainActor @Observable
+final class GoogleService {
+    private let store: Store
+    /// Called after a sync brought something new, so the windows reload.
+    var onChange: (@MainActor (_ initial: Bool) -> Void)?
+
+    private(set) var config: GoogleClientConfig?
+    var signingIn = false
+    /// First read of a mailbox: messages done and total, per account.
+    var progress: [Int64: GmailSync.Progress] = [:]
+    var lastSync: [Int64: Date] = [:]
+    var errors: [Int64: String] = [:]
+    private var sessions: [Int64: GoogleSession] = [:]
+    private var syncing: Set<Int64> = []
+    private var loop: Task<Void, Never>?
+
+    init(store: Store) {
+        self.store = store
+        config = Keychain.get("google-client").flatMap { try? JSONDecoder().decode(GoogleClientConfig.self, from: Data($0.utf8)) }
+    }
+
+    // MARK: Setup
+
+    /// Reads the OAuth client file downloaded from Google Cloud Console and keeps it in the Keychain.
+    func importClient(_ url: URL) throws {
+        let config = try GoogleClientConfig(downloaded: Data(contentsOf: url))
+        Keychain.set("google-client", String(decoding: try JSONEncoder().encode(config), as: UTF8.self))
+        self.config = config
+    }
+
+    /// Signs in in the browser and adds the account, or renews the sign-in of one already added.
+    func signIn() async throws -> Account {
+        guard let config else { throw GoogleError.auth("Nejdřív načti soubor OAuth klienta.") }
+        signingIn = true
+        defer { signingIn = false }
+        let grant = try await GoogleOAuth.authorize(config: config) { url in
+            Task { @MainActor in NSWorkspace.shared.open(url) }
+        }
+        guard !grant.email.isEmpty else { throw GoogleError.auth("Google neřekl, kdo se přihlásil.") }
+        Keychain.set("google:\(grant.email.lowercased())", grant.refreshToken)
+        let existing = try store.accounts().first { $0.kind == "gmail" && $0.email.caseInsensitiveCompare(grant.email) == .orderedSame }
+        let account: Account
+        if let existing {
+            account = existing
+        } else {
+            let palette = ["#2F6FED", "#9A5BD0", "#2E9D6A", "#D9730D", "#C2410C", "#0E7490"]
+            let used = try store.accounts().filter { $0.kind != "demo" }.count
+            let domain = grant.email.split(separator: "@").last.map(String.init) ?? "Google"
+            account = try store.addAccount(Account(kind: "gmail", email: grant.email, name: domain == "gmail.com" ? "Gmail" : domain,
+                                                   color: palette[used % palette.count]))
+        }
+        let id = account.id!
+        sessions[id] = GoogleSession(config: config, refreshToken: grant.refreshToken, accessToken: grant.accessToken, expiresAt: grant.expiresAt)
+        errors[id] = nil
+        try? await prepare(account)
+        return account
+    }
+
+    /// First things after sign-in: the Gmail signature and which calendars to show.
+    private func prepare(_ account: Account) async throws {
+        guard let id = account.id, let session = session(for: account) else { return }
+        if (try? store.signature(accountId: id))?.isEmpty ?? true,
+           let primary = try await GmailAPI(session: session).sendAs().first(where: { $0.isPrimary == true }),
+           let html = primary.signature, !html.isEmpty {
+            try store.setSignature(HTMLText.plain(html), accountId: id)
+        }
+        let calendars = try await GoogleCalendarAPI(session: session).calendars()
+        cachedCalendars[id] = calendars
+        if chosenCalendars(id) == nil {
+            setChosenCalendars(calendars.filter { $0.primary == true }.map(\.id), for: id)
+        }
+    }
+
+    func session(for account: Account) -> GoogleSession? {
+        guard let id = account.id else { return nil }
+        if let s = sessions[id] { return s }
+        guard let config, let token = Keychain.get("google:\(account.email.lowercased())") else { return nil }
+        let s = GoogleSession(config: config, refreshToken: token)
+        sessions[id] = s
+        return s
+    }
+
+    /// Forgets the account: its mail and events go from this Mac, the sign-in from the Keychain. Nothing changes in Gmail.
+    func disconnect(_ account: Account) throws {
+        guard let id = account.id else { return }
+        try store.removeAccount(id)
+        Keychain.set("google:\(account.email.lowercased())", nil)
+        sessions[id] = nil
+        errors[id] = nil
+        progress[id] = nil
+        UserDefaults.standard.removeObject(forKey: "calendars.\(account.email.lowercased())")
+    }
+
+    // MARK: Calendars to show
+
+    var cachedCalendars: [Int64: [GoogleCalendarAPI.CalendarInfo]] = [:]
+
+    func calendars(for account: Account) async -> [GoogleCalendarAPI.CalendarInfo] {
+        guard let id = account.id else { return [] }
+        if let cached = cachedCalendars[id] { return cached }
+        guard let session = session(for: account), let list = try? await GoogleCalendarAPI(session: session).calendars() else { return [] }
+        cachedCalendars[id] = list
+        return list
+    }
+
+    func chosenCalendars(_ accountId: Int64) -> [String]? {
+        guard let email = try? store.account(accountId)?.email.lowercased() else { return nil }
+        return UserDefaults.standard.stringArray(forKey: "calendars.\(email)")
+    }
+
+    func setChosenCalendars(_ ids: [String], for accountId: Int64) {
+        guard let email = try? store.account(accountId)?.email.lowercased() else { return }
+        UserDefaults.standard.set(ids, forKey: "calendars.\(email)")
+    }
+
+    // MARK: Sync
+
+    var googleAccounts: [Account] { ((try? store.accounts()) ?? []).filter { $0.kind == "gmail" } }
+
+    /// Starts the background loop: mail every minute, calendars every fifth round.
+    func start() {
+        guard loop == nil else { return }
+        loop = Task { [weak self] in
+            var round = 0
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.syncAll(calendars: round % 5 == 0)
+                round += 1
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+
+    func syncAll(calendars: Bool = true) async {
+        for account in googleAccounts { await sync(account, calendars: calendars) }
+    }
+
+    func sync(_ account: Account, calendars: Bool = true) async {
+        guard let id = account.id, !syncing.contains(id), let session = session(for: account) else { return }
+        syncing.insert(id)
+        defer { syncing.remove(id) }
+        let initial = (try? store.account(id))?.syncState == nil
+        do {
+            var mail = GmailSync(api: GmailAPI(session: session), store: store, accountId: id, ownAddress: account.email)
+            mail.parallel = 8
+            let new = try await mail.run { p in Task { @MainActor [weak self] in self?.progress[id] = p } }
+            progress[id] = nil
+            if calendars { try await syncCalendars(account) }
+            lastSync[id] = Date()
+            errors[id] = nil
+            if new > 0 || initial || calendars { onChange?(initial) }
+        } catch {
+            errors[id] = error.localizedDescription
+        }
+    }
+
+    func syncCalendars(_ account: Account) async throws {
+        guard let id = account.id, let session = session(for: account) else { return }
+        let chosen = chosenCalendars(id) ?? []
+        let all = await calendars(for: account)
+        let target = all.first { $0.primary == true }?.id ?? chosen.first ?? "primary"
+        let sync = GoogleCalendarSync(api: GoogleCalendarAPI(session: session), store: store, accountId: id, calendarIds: chosen, defaultCalendar: target)
+        try await sync.push()
+        try await sync.pull()
+    }
+
+    /// Sends local calendar changes of the account now.
+    func pushCalendar(_ accountId: Int64) {
+        guard let account = googleAccounts.first(where: { $0.id == accountId }) else { return }
+        Task {
+            do { try await syncCalendars(account); onChange?(false) }
+            catch { errors[accountId] = error.localizedDescription }
+        }
+    }
+
+    // MARK: Mail actions
+
+    /// Runs a Gmail change for a thread when it belongs to a Google account. Returns false for other accounts.
+    @discardableResult
+    func onThread(_ threadId: Int64, _ action: @escaping @Sendable (GmailAPI, String) async throws -> Void) -> Bool {
+        guard let ref = try? store.providerThread(threadId), let account = googleAccounts.first(where: { $0.id == ref.accountId }),
+              let session = session(for: account) else { return false }
+        Task {
+            do { try await action(GmailAPI(session: session), ref.providerThreadId) }
+            catch { errors[ref.accountId] = "Gmail: \(error.localizedDescription)" }
+        }
+        return true
+    }
+
+    /// Sends a message from a Google account. Throws when Gmail refuses it.
+    func send(accountId: Int64, to: [String], cc: [String], subject: String, body: String, replyTo threadId: Int64?) async throws {
+        guard let account = googleAccounts.first(where: { $0.id == accountId }), let session = session(for: account) else {
+            throw GoogleError.auth("Účet není připojený ke Googlu.")
+        }
+        var references: [String] = []
+        var providerThread: String?
+        if let threadId {
+            references = (try? store.messageIds(inThread: threadId)) ?? []
+            providerThread = try? store.providerThread(threadId)?.providerThreadId
+        }
+        let sender = try await GmailAPI(session: session).sendAs().first { $0.isPrimary == true }
+        let mail = MailComposer(fromName: sender?.displayName ?? "", fromAddress: account.email, to: to, cc: cc, subject: subject, body: body,
+                                inReplyTo: references.last, references: references)
+        try await GmailAPI(session: session).send(raw: mail.raw, threadId: providerThread)
+        await sync(account, calendars: false)
+    }
+}

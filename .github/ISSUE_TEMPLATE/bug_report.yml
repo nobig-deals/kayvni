@@ -1,0 +1,28 @@
+name: Bug report
+description: Something in Kayvni doesn't work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Leave out real mail content and addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. …
+        2. …
+  - type: input
+    id: version
+    attributes:
+      label: Kayvni and macOS version
+      placeholder: Kayvni 0.1.0 (commit abc1234), macOS 26.1
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot or log
+      description: Optional. Blur anything private.

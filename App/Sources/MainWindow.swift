@@ -1,0 +1,272 @@
+import NodCore
+import SwiftUI
+
+/// The whole window: account rail, sidebar, and the mail or calendar pane with its bar.
+struct RootView: View {
+    @Environment(AppModel.self) private var model
+
+    @AppStorage("skipTrashConfirm") private var skipTrashConfirm = false
+    @Environment(\.openSettings) private var openSettings
+
+    private var trashTitle: String {
+        guard let id = model.confirmTrash else { return "Smazat konverzaci?" }
+        let row = model.detail?.row.id == id ? model.detail?.row : model.rows.first { $0.id == id }
+        return row.map { "Smazat konverzaci „\($0.subject)“?" } ?? "Smazat konverzaci?"
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            RailView().frame(width: 56)
+            SidebarView().frame(width: 204)
+            VStack(spacing: 0) {
+                TopBar()
+                Theme.sep.frame(height: 1)
+                switch model.view {
+                case .mail: MailView()
+                case .calendar: CalendarView()
+                }
+            }
+            .background(Color.white)
+        }
+        .background(Theme.side)
+        .ignoresSafeArea()
+        .sheet(isPresented: Binding(get: { model.showOnboarding }, set: { model.showOnboarding = $0 })) {
+            OnboardingView().environment(model).interactiveDismissDisabled()
+        }
+        .sheet(isPresented: Binding(get: { model.composing != nil }, set: { if !$0 { model.composing = nil } })) {
+            if let draft = model.composing { ComposeView(draft: draft).environment(model) }
+        }
+        .sheet(isPresented: Binding(get: { model.feedbackFor != nil }, set: { if !$0 { model.feedbackFor = nil } })) {
+            if let id = model.feedbackFor { FeedbackSheet(threadId: id).environment(model) }
+        }
+        .confirmationDialog(trashTitle, isPresented: Binding(get: { model.confirmTrash != nil }, set: { if !$0 { model.confirmTrash = nil } }),
+                            titleVisibility: .visible) {
+            Button("Smazat", role: .destructive) {
+                if let id = model.confirmTrash { model.trash(id) }
+                model.confirmTrash = nil
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Zrušit", role: .cancel) { model.confirmTrash = nil }
+        } message: {
+            Text("Konverzace se přesune do Koše, odkud ji můžeš vrátit.")
+        }
+        .dialogSuppressionToggle("Neptat se znovu", isSuppressed: $skipTrashConfirm)
+        .task {
+            Snapshot.scheduleSettingsIfAsked(openSettings)
+            if model.pendingOnboarding {
+                model.pendingOnboarding = false
+                try? await Task.sleep(for: .milliseconds(300))
+                model.showOnboarding = true
+            }
+        }
+        .frame(minWidth: 1020, minHeight: 640)
+        .font(.system(size: 13))
+        .foregroundStyle(Theme.text)
+        .tint(Theme.accent)
+        // The design is light. A dark variant is not drawn yet.
+        .preferredColorScheme(.light)
+    }
+}
+
+struct RailView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: 10) {
+            chip(id: nil, color: Color.black.opacity(0.1), badge: 0, help: "Všechny účty") {
+                Image(systemName: "square.stack.3d.up").font(.system(size: 14)).foregroundStyle(Theme.text)
+            }
+            ForEach(model.accounts) { account in
+                chip(id: account.id, color: Color(css: account.color), badge: model.badges[account.id ?? 0] ?? 0, help: account.name) {
+                    Text(String(account.name.prefix(1))).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                }
+            }
+            Spacer()
+        }
+        .padding(.top, 50)
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .gesture(WindowDragGesture())
+    }
+
+    private func chip(id: Int64?, color: Color, badge: Int, help: String, @ViewBuilder label: () -> some View) -> some View {
+        Button { model.accountId = id } label: {
+            label()
+                .frame(width: 34, height: 34)
+                .background(color, in: RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                    if model.accountId == id {
+                        RoundedRectangle(cornerRadius: 13).strokeBorder(Theme.accent, lineWidth: 2).padding(-4)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if badge > 0 {
+                        Text("\(badge)").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 4).frame(minWidth: 16, minHeight: 16)
+                            .background(Theme.text, in: Capsule())
+                            .offset(x: 5, y: -5)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+}
+
+struct SidebarView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(model.account?.name ?? "Všechny účty").font(.system(size: 15, weight: .semibold))
+                Text(model.account.map { $0.kind == "demo" ? "Ukázkový účet" : $0.email } ?? plural(model.accounts.count, "účet", "účty", "účtů"))
+                    .font(.system(size: 11.5)).foregroundStyle(Theme.sec)
+            }
+            .padding(.horizontal, 8).padding(.bottom, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .gesture(WindowDragGesture())
+
+            if model.view == .mail {
+                QueueRow()
+                row(.state(.me), "arrowshape.turn.up.left", model.counts[.me])
+                row(.state(.them), "clock", model.counts[.them])
+                row(.state(.fyi), "eye", model.counts[.fyi])
+                row(.state(.done), "checkmark", nil)
+                heading("Složky")
+                row(.category(.important), "star", model.unreadByCategory[.important])
+                row(.category(.newsletter), "newspaper", model.unreadByCategory[.newsletter])
+                row(.category(.notification), "bell", model.unreadByCategory[.notification])
+                row(.drafts, "doc", model.drafts.count)
+                row(.all, "envelope", nil)
+                row(.category(.spam), "xmark.bin", model.unreadByCategory[.spam], tint: Theme.sec)
+                row(.trash, "trash", nil, tint: Theme.sec)
+                if !model.topics.isEmpty {
+                    heading("Témata")
+                    ForEach(model.topics) { row(.topic($0.name), "number", $0.open, tint: Theme.ter) }
+                }
+            } else {
+                CalendarSidebar()
+            }
+            Spacer()
+        }
+        .padding(.top, 50).padding(.horizontal, 8).padding(.bottom, 10)
+    }
+
+    /// "Příchozí": new mail on its way through Claude, with a spinner while Claude reads.
+    private struct QueueRow: View {
+        @Environment(AppModel.self) private var model
+        var body: some View {
+            Button { model.box = .queue; model.search = "" } label: {
+                HStack(spacing: 8) {
+                    Group {
+                        if model.isTriaging { ProgressView().controlSize(.mini) }
+                        else { Image(systemName: "tray.and.arrow.down").font(.system(size: 13)).foregroundStyle(Theme.accent) }
+                    }
+                    .frame(width: 16)
+                    Text("Příchozí")
+                    Spacer(minLength: 4)
+                    if (model.queue["failed"] ?? 0) > 0 { Circle().fill(Theme.warn).frame(width: 6, height: 6) }
+                    if model.queueTotal > 0 { Text("\(model.queueTotal)").font(.system(size: 12)).foregroundStyle(Theme.sec) }
+                }
+                .padding(.horizontal, 8).frame(height: 30)
+                .background(model.box == .queue && !model.isSearching ? Theme.pick : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func heading(_ title: String) -> some View {
+        Text(title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.sec)
+            .padding(.horizontal, 8).padding(.top, 16).padding(.bottom, 5)
+    }
+
+    private func row(_ box: Box, _ icon: String, _ count: Int?, tint: Color = Theme.accent) -> some View {
+        Button { model.box = box; model.search = "" } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon).font(.system(size: 13)).foregroundStyle(tint).frame(width: 16)
+                Text(box.title).lineLimit(1)
+                Spacer(minLength: 4)
+                if let count, count > 0 { Text("\(count)").font(.system(size: 12)).foregroundStyle(Theme.sec) }
+            }
+            .padding(.horizontal, 8).frame(height: 30)
+            .background(model.box == box && !model.isSearching ? Theme.pick : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct TopBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        HStack(spacing: 10) {
+            HStack(spacing: 0) {
+                segment("Pošta", "envelope", .mail).keyboardShortcut("1", modifiers: .command).help("Pošta (⌘1)")
+                segment("Kalendář", "calendar", .calendar).keyboardShortcut("2", modifiers: .command).help("Kalendář (⌘2)")
+            }
+            .padding(2)
+            .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+
+            if model.view == .mail {
+                Text(model.isSearching ? "Hledání" : model.box.title).font(.system(size: 15, weight: .semibold)).padding(.leading, 8)
+                Text(status).font(.system(size: 12.5)).foregroundStyle(Theme.sec).lineLimit(1)
+                Spacer(minLength: 8)
+                if (model.queue["pending"] ?? 0) > 0, !model.isTriaging {
+                    Button("Roztřídit \(model.queue["pending"] ?? 0)") { model.runTriage() }
+                        .buttonStyle(PillButtonStyle(prominent: false, small: true))
+                }
+                ThreadActions()
+                Button { model.newMessage() } label: { Image(systemName: "square.and.pencil") }.buttonStyle(IconButtonStyle()).help("Nová zpráva (⌘N)")
+                    .keyboardShortcut("n", modifiers: .command).disabled(model.accounts.isEmpty)
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.ter)
+                    TextField("Hledat", text: $model.search).textFieldStyle(.plain)
+                }
+                .padding(.horizontal, 9).frame(width: 190, height: 28)
+                .background(Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
+            } else {
+                CalendarBar()
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 52)
+        .background(Color.white.contentShape(Rectangle()).gesture(WindowDragGesture()))
+    }
+
+    private var status: String {
+        if let p = model.google.progress.values.first, p.total > 0 { return "Stahuju poštu z Gmailu: \(p.done) z \(p.total)." }
+        if !model.notice.isEmpty { return model.notice }
+        if let error = model.google.errors.values.first { return error }
+        if model.accounts.isEmpty { return "" }
+        if model.isTriaging {
+            let left = (model.queue["pending"] ?? 0) + (model.queue["running"] ?? 0)
+            return "Claude třídí, zbývá \(left)."
+        }
+        let n = model.waiting
+        return n == 0 ? "Nic na tebe nečeká." : plural(n, "věc čeká", "věci čekají", "věcí čeká") + " na tebe."
+    }
+
+    private func segment(_ title: String, _ symbol: String, _ view: MainView) -> some View {
+        Button { model.view = view } label: {
+            HStack(spacing: 6) {
+                Image(systemName: symbol).font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(model.view == view ? Theme.accent : Theme.sec)
+                Text(title).font(.system(size: 13, weight: .medium))
+            }
+                .foregroundStyle(model.view == view ? Theme.text : Theme.sec)
+                .padding(.horizontal, 13).frame(height: 28)
+                .background {
+                    if model.view == view {
+                        RoundedRectangle(cornerRadius: 6).fill(.white).shadow(color: .black.opacity(0.14), radius: 1, y: 1)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
