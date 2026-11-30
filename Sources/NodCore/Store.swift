@@ -325,6 +325,37 @@ public final class Store: Sendable {
         }
     }
 
+    /// Gives stored bodies their letters back where an earlier version read UTF-8 as windows-1250 (`Mojibake`),
+    /// and puts the fixed text in the search index. Returns how many bodies changed.
+    @discardableResult
+    static func repairMojibake(_ db: Database) throws -> Int {
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT b.messageId, b.text, b.html, m.subject, m.fromName, m.fromAddr FROM message_body b JOIN message m ON m.id = b.messageId
+            WHERE instr(b.text, 'Ă') OR instr(b.text, 'Ä') OR instr(b.text, 'Ĺ') OR instr(b.text, 'Â') OR instr(b.text, 'Ã') OR instr(b.text, 'Å')
+               OR instr(CAST(b.html AS TEXT), 'Ă') OR instr(CAST(b.html AS TEXT), 'Ä') OR instr(CAST(b.html AS TEXT), 'Ĺ')
+               OR instr(CAST(b.html AS TEXT), 'Â') OR instr(CAST(b.html AS TEXT), 'Ã') OR instr(CAST(b.html AS TEXT), 'Å')
+            """)
+        var changed = 0
+        for row in rows {
+            let id: Int64 = row["messageId"]
+            let text: String = row["text"]
+            let html = (row["html"] as Data?).flatMap { String(data: $0, encoding: .utf8) }
+            let fixedText = Mojibake.repair(text)
+            let fixedHTML = html.flatMap(Mojibake.repair)
+            guard fixedText != nil || fixedHTML != nil else { continue }
+            try db.execute(sql: "UPDATE message_body SET text = ?, html = ? WHERE messageId = ?",
+                           arguments: [fixedText ?? text, (fixedHTML ?? html).map { Data($0.utf8) }, id])
+            if let fixedText {
+                let sender = "\(row["fromName"] as String) \(row["fromAddr"] as String)"
+                try db.execute(sql: "DELETE FROM message_fts WHERE rowid = ?", arguments: [id])
+                try db.execute(sql: "INSERT INTO message_fts(rowid, subject, sender, body) VALUES (?, ?, ?, ?)",
+                               arguments: [id, row["subject"] as String, sender, fixedText])
+            }
+            changed += 1
+        }
+        return changed
+    }
+
     public func setTrashed(_ threadId: Int64, _ trashed: Bool) throws {
         try db.write { try $0.execute(sql: "UPDATE thread SET trashed = ? WHERE id = ?", arguments: [trashed, threadId]) }
     }

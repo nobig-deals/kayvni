@@ -137,6 +137,10 @@ func gmailMessage(id: String, thread: String, labels: [String], from: String = "
     #expect(GmailMapper.incoming(spam, accountId: 1, ownAddress: "m@example.com") == nil)
 
     #expect(MIMEWords.decode("=?iso-8859-2?Q?P=F8=EDli=B9_=BElu=BBou=E8k=FD?=") == "Příliš žluťoučký")
+
+    // A part that says windows-1250 but carries UTF-8 keeps its letters; a real windows-1250 part still reads right.
+    #expect(GmailMapper.Content.string(Data("Dobrý den, v rámcové smlouvě".utf8), charset: "windows-1250") == "Dobrý den, v rámcové smlouvě")
+    #expect(GmailMapper.Content.string("Dobrý den, v rámcové smlouvě".data(using: .windowsCP1250)!, charset: "windows-1250") == "Dobrý den, v rámcové smlouvě")
     #expect(HTMLText.plain("<style>p{}</style><p>Ahoj&nbsp;Radko</p><ul><li>jedna</li></ul>") == "Ahoj Radko\n• jedna")
     #expect(Address.list(#""Novák, Petr" <p@x.example>, jana@y.example"#) == [#""Novák, Petr" <p@x.example>"#, "jana@y.example"])
 }

@@ -199,6 +199,74 @@ public enum ModelText {
     }
 }
 
+/// UTF-8 text that was read as a one-byte charset, "DobrĂ˝ den" for "Dobrý den". Versions before 0.1 stored
+/// some Gmail bodies like that. Each run of letters whose bytes in that charset form one UTF-8 letter becomes
+/// that letter again; anything else stays, so text mixed with correct letters (from HTML entities, say) is fixed too.
+public enum Mojibake {
+    /// Lead bytes of two-byte UTF-8 letters as windows-1250, latin-2, windows-1252 and latin-1 show them.
+    static let marks: Set<Unicode.Scalar> = ["Ă", "Ä", "Ĺ", "Â", "Ã", "Å"]
+    static let charsets: [String.Encoding] = [.windowsCP1250, .isoLatin2, .windowsCP1252, .isoLatin1]
+
+    /// Letters of the languages this mail is in. Between two repairs that leave as few marks, the one with more of
+    /// these wins: latin-2 text repaired as windows-1250 gives "å" where "á" belongs.
+    static let letters = Set("áčďéěíňóřšťúůýžäöüôľĺŕąćęłńśźżőűÁČĎÉĚÍŇÓŘŠŤÚŮÝŽÄÖÜÔĽĹŔĄĆĘŁŃŚŹŻŐŰß–—„“”‚‘’…•€".unicodeScalars)
+    /// Bytes a windows charset leaves undefined; decoding turns them into control characters of the same value.
+    static let undefined: [String.Encoding: Set<UInt32>] = [.windowsCP1250: [0x81, 0x83, 0x88, 0x90, 0x98], .windowsCP1252: [0x81, 0x8D, 0x8F, 0x90, 0x9D]]
+
+    /// The repaired text, or nil when there is nothing to repair.
+    public static func repair(_ text: String) -> String? {
+        let before = markCount(text)
+        guard before > 0 else { return nil }
+        var best: (text: String, marks: Int, letters: Int)?
+        for charset in charsets {
+            let fixed = repair(text, as: charset)
+            let left = markCount(fixed)
+            let known = fixed.unicodeScalars.reduce(0) { $0 + (letters.contains($1) ? 1 : 0) }
+            guard left < before else { continue }
+            if let b = best, (b.marks, -b.letters) <= (left, -known) { continue }
+            best = (fixed, left, known)
+        }
+        return best?.text
+    }
+
+    static func markCount(_ text: String) -> Int { text.unicodeScalars.reduce(0) { $0 + (marks.contains($1) ? 1 : 0) } }
+
+    static func repair(_ text: String, as charset: String.Encoding) -> String {
+        let scalars = Array(text.unicodeScalars)
+        var bytes: [Unicode.Scalar: UInt8?] = [:]
+        func byte(_ s: Unicode.Scalar) -> UInt8? {
+            if s.isASCII { return UInt8(s.value) }
+            // Control characters 0x80–0x9F come from the byte of the same value, in latin charsets and in the gaps
+            // of windows ones; Foundation will not encode them back.
+            if (0x80...0x9F).contains(s.value), undefined[charset].map({ $0.contains(s.value) }) ?? true { return UInt8(s.value) }
+            if let known = bytes[s] { return known }
+            let data = String(s).data(using: charset)
+            let b: UInt8? = data?.count == 1 ? data?.first : nil
+            bytes[s] = b
+            return b
+        }
+        var out = String.UnicodeScalarView()
+        var i = 0
+        while i < scalars.count {
+            if let lead = byte(scalars[i]), (0xC2...0xF4).contains(lead) {
+                let n = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2
+                if i + n <= scalars.count {
+                    let run = (0..<n).compactMap { byte(scalars[i + $0]) }
+                    if run.count == n, run.dropFirst().allSatisfy({ $0 & 0xC0 == 0x80 }),
+                       let letter = String(bytes: run, encoding: .utf8), letter.unicodeScalars.count == 1 {
+                        out.append(contentsOf: letter.unicodeScalars)
+                        i += n
+                        continue
+                    }
+                }
+            }
+            out.append(scalars[i])
+            i += 1
+        }
+        return String(out)
+    }
+}
+
 /// One event Claude read out of a conversation. Dates are local; nothing is written until the user confirms.
 public struct ProposedEvent: Codable, Sendable, Hashable {
     public var title: String

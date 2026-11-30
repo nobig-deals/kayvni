@@ -34,6 +34,8 @@ Nativní macOS aplikace pro poštu a kalendář. Místo složek ukazuje, co kdo 
 
 Konverzace, která se od posledního třídění nezměnila, se znovu neposílá (otisk vstupu). Změna promptu zvedne `promptVersion` a staré výsledky se přepočítají.
 
+Text, který je platné UTF-8, se čte jako UTF-8, i když hlavička části uvádí windows-1250 nebo latin-2: Gmail ho tak někdy předá a čtení podle hlavičky dělalo z „Dobrý“ „DobrĂ˝“. Takto poškozená těla z dřívějška opravují migrace `v10`/`v11` (`Mojibake.repair`, po jednotlivých písmenech) včetně fulltextu.
+
 Prázdná odpověď (bez shrnutí nebo s návrhem bez popisku) se neuloží a jde na nový pokus. Prázdné výsledky uložené dřív vrátí do fronty `Store.requeueBlankTriage` při startu.
 
 Klik na konverzaci (nebo šipky, nebo otevření odjinud) ji označí jako přečtenou i v Gmailu. Automatický výběr po načtení nebo archivaci ne.

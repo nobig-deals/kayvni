@@ -180,7 +180,11 @@ public enum GmailMapper {
             }
         }
 
+        /// Valid UTF-8 is read as UTF-8 whatever the header says: parts can arrive already re-encoded while the
+        /// header still names windows-1250, and reading them by the header turned "Dobrý" into "DobrĂ˝".
+        /// Real windows-1250 or latin-2 text with accented letters is not valid UTF-8, so it still goes by its charset.
         static func string(_ data: Data, charset: String?) -> String {
+            if let s = String(data: data, encoding: .utf8) { return s }
             if let charset, charset != "utf-8", charset != "us-ascii" {
                 let cf = CFStringConvertIANACharSetNameToEncoding(charset as CFString)
                 if cf != kCFStringEncodingInvalidId,

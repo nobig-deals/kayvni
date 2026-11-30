@@ -249,6 +249,13 @@ enum Schema {
             ALTER TABLE event ADD COLUMN allDay INTEGER NOT NULL DEFAULT 0;
             """)
         }
+        m.registerMigration("v10-mojibake") { db in
+            try Store.repairMojibake(db)
+        }
+        // v10 fixed only bodies damaged throughout; this pass also fixes latin-2 ones and those mixed with correct letters.
+        m.registerMigration("v11-mojibake-letters") { db in
+            try Store.repairMojibake(db)
+        }
         return m
     }
 }

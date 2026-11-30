@@ -398,3 +398,22 @@ private func makeStore() throws -> (Store, Int64) {
     try store.deleteEvent(saved.id!)
     #expect(try store.events(forThread: id).isEmpty)
 }
+
+@Test func bodiesReadInTheWrongCharsetGetTheirLettersBack() throws {
+    #expect(Mojibake.repair("DobrĂ˝ den, v rĂˇmcovĂ© smlouvÄ›") == "Dobrý den, v rámcové smlouvě")
+    #expect(Mojibake.repair("Dobrý den, v rámcové smlouvě") == nil)
+    #expect(Mojibake.repair("Grüße aus Österreich, Ä") == nil)
+    // Read as latin-2, with a correct letter from an HTML entity in the middle.
+    let latin2 = String(data: Data("Prosím o účast – testování".utf8), encoding: .isoLatin2)!
+    #expect(Mojibake.repair(latin2.replacingOccurrences(of: "o ", with: "o č ")) == "Prosím o č účast – testování")
+
+    let store = try Store()
+    let account = try store.addAccount(Account(kind: "gmail", email: "me@example.com", name: "Já", color: "#2F6FED"))
+    try store.ingest([msg(account.id!, "m1", thread: "t1", date: 1_795_000_000, body: "DobrĂ˝ den, posĂ­lĂˇm smlouvu")], triageSince: 0)
+    let fixed = try store.db.write { try Store.repairMojibake($0) }
+    #expect(fixed == 1)
+    let thread = try #require(try store.search("smlouvu").first)
+    #expect(try store.messages(inThread: thread.id).first?.text == "Dobrý den, posílám smlouvu")
+    #expect(try store.search("posilam").count == 1)
+    #expect(try store.db.write { try Store.repairMojibake($0) } == 0)
+}
