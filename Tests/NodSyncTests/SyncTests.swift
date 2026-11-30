@@ -46,6 +46,26 @@ func b64(_ s: String) -> String { Base64URL.encode(Data(s.utf8)) }
     #expect(throws: GoogleError.self) { try GoogleClientConfig(downloaded: Data(#"{"web":{"client_id":"a","client_secret":"b"}}"#.utf8)) }
 }
 
+@Test func setupLinksPointAtTheClientsProject() throws {
+    let file = Data(#"{"installed":{"client_id":"123-abc.apps.googleusercontent.com","client_secret":"s","project_id":"kayvni-42"}}"#.utf8)
+    let client = try GoogleClientConfig(downloaded: file)
+    #expect(client.projectId == "kayvni-42")
+    #expect(client.enableAPIs.absoluteString.contains("apiid=gmail.googleapis.com,calendar-json.googleapis.com&project=kayvni-42"))
+    // A client saved before the project ID was kept: the client ID starts with the project number.
+    let old = GoogleClientConfig(clientId: "123-abc.apps.googleusercontent.com", clientSecret: "s")
+    #expect(old.enableAPIs.absoluteString.hasSuffix("project=123"))
+    #expect(try JSONDecoder().decode(GoogleClientConfig.self, from: Data(#"{"clientId":"a","clientSecret":"b"}"#.utf8)) == GoogleClientConfig(clientId: "a", clientSecret: "b"))
+
+    let setup = GoogleClientConfig.personalSetup(for: "ana@example.com").absoluteString
+    #expect(setup == "https://console.cloud.google.com/auth/overview/personal?apis=ws&clientType=desktop&authuser=ana@example.com")
+    #expect(!GoogleClientConfig.personalSetup(for: nil).absoluteString.contains("authuser"))
+
+    let off = GoogleError.http(status: 403, message: "Gmail API has not been used in project 123 before or it is disabled. Enable it by visiting …")
+    #expect(off.isAPIDisabled)
+    #expect(!GoogleError.http(status: 403, message: "Insufficient Permission").isAPIDisabled)
+    #expect(!GoogleError.http(status: 404, message: "it is disabled").isAPIDisabled)
+}
+
 @Test func theLocalServerCatchesTheBrowsersRedirect() async throws {
     let server = try LoopbackServer()
     let port = try await server.start()

@@ -7,23 +7,46 @@ import Network
 public struct GoogleClientConfig: Codable, Sendable, Equatable {
     public var clientId: String
     public var clientSecret: String
+    /// The Google Cloud project the client belongs to; older saved clients don't have it.
+    public var projectId: String?
 
-    public init(clientId: String, clientSecret: String) { self.clientId = clientId; self.clientSecret = clientSecret }
+    public init(clientId: String, clientSecret: String, projectId: String? = nil) {
+        self.clientId = clientId; self.clientSecret = clientSecret; self.projectId = projectId
+    }
 
     /// Reads the JSON file Google Cloud Console offers for download.
     public init(downloaded json: Data) throws {
         struct File: Decodable {
-            struct Client: Decodable { var client_id: String; var client_secret: String }
+            struct Client: Decodable { var client_id: String; var client_secret: String; var project_id: String? }
             var installed: Client?
             var web: Client?
         }
         guard let file = try? JSONDecoder().decode(File.self, from: json), let c = file.installed ?? file.web else {
-            throw GoogleError.auth("Tohle není soubor OAuth klienta z Google Cloud Console. Stáhni JSON u klienta typu Desktop app.")
+            throw GoogleError.auth("Tohle není soubor, který Google stáhl po vytvoření přístupu. Hledej ve Stažených soubor client_secret_….json.")
         }
         if file.installed == nil {
-            throw GoogleError.auth("Klient je typu Web. Kayvni potřebuje klienta typu Desktop app.")
+            throw GoogleError.auth("Tenhle přístup je pro web. Kayvni potřebuje typ Desktop app: vytvoř ho znovu podle kroku 2.")
         }
-        self.init(clientId: c.client_id, clientSecret: c.client_secret)
+        self.init(clientId: c.client_id, clientSecret: c.client_secret, projectId: c.project_id)
+    }
+
+    /// The page that turns on the Gmail and Calendar APIs in the client's project. The client ID starts with
+    /// the project number, so this works for clients saved before the project ID was kept.
+    public var enableAPIs: URL {
+        let project = projectId ?? String(clientId.prefix { $0 != "-" })
+        var url = URLComponents(string: "https://console.cloud.google.com/flows/enableapi")!
+        url.queryItems = [URLQueryItem(name: "apiid", value: "gmail.googleapis.com,calendar-json.googleapis.com"),
+                          URLQueryItem(name: "project", value: project)]
+        return url.url!
+    }
+
+    /// Google's Personal mode page: in one step it makes a project with the Workspace APIs on and a Desktop app
+    /// client that only the signed-in account can use, with no app verification and no weekly sign-in.
+    public static func personalSetup(for email: String?) -> URL {
+        var url = URLComponents(string: "https://console.cloud.google.com/auth/overview/personal")!
+        url.queryItems = [URLQueryItem(name: "apis", value: "ws"), URLQueryItem(name: "clientType", value: "desktop")]
+        if let email, !email.isEmpty { url.queryItems?.append(URLQueryItem(name: "authuser", value: email)) }
+        return url.url!
     }
 }
 

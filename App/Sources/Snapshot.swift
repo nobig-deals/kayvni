@@ -13,7 +13,7 @@ enum Snapshot {
             // Each onboarding step, drawn in its own window: a sheet is not drawn while the app runs in the background.
             Task {
                 try? await Task.sleep(for: .seconds(1))
-                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 560), styleMask: [.titled], backing: .buffered, defer: false)
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
                 window.contentView = NSHostingView(rootView: OnboardingView().environment(model))
                 for step in OnboardingStep.allCases {
                     model.onboardingStep = step

@@ -60,14 +60,31 @@ Early. It works with Gmail and Google Calendar; Microsoft 365 and IMAP are plann
 ## Set up
 
 1. Build and open the app (see [Build from source](#build-from-source)). It starts with demo data.
-2. Create a Google OAuth client. Gmail's scopes are restricted, so a shared client would need Google's paid security review; your own client is free.
-   1. In [Google Cloud Console](https://console.cloud.google.com/projectcreate), create a project and enable the **Gmail API** and the **Google Calendar API**.
-   2. Under **Google Auth Platform**, fill in **Branding** (an app name is enough). Under **Audience**, choose **Internal** if you have Google Workspace. Otherwise choose **External** and add yourself as a test user; Google then asks you to sign in again every 7 days.
-   3. Under **Clients**, create a client of type **Desktop app** and download its JSON.
-3. In Kayvni's onboarding, choose **Načíst soubor klienta…** (load client file), then **Přihlásit se Googlem** (sign in with Google). You can add more accounts later in Settings → Účty.
-4. Add an Anthropic API key from [console.anthropic.com](https://console.anthropic.com/settings/keys) in the onboarding or in Settings → Claude, and pick a model. Without a key, the demo mail is sorted with prepared answers.
+2. Connect Google (see [Connect Google](#connect-google)). The onboarding walks you through it in four steps.
+3. Add an Anthropic API key from [console.anthropic.com](https://console.anthropic.com/settings/keys) in the onboarding or in Settings → Claude, and pick a model. Without a key, the demo mail is sorted with prepared answers.
 
 When more than 30 conversations are waiting to be sorted, for example after the first sync, Kayvni waits for you to press **Roztřídit** (sort) before it spends tokens on them.
+
+### Connect Google
+
+Kayvni signs in to Google with an OAuth client you create in your own Google account. Gmail's scopes are restricted, so a client shared by everyone would need Google's paid security review; your own client is free and only you can use it.
+
+The quick way, which the onboarding follows, uses Google's [Personal mode](https://support.google.com/cloud/answer/15544987#personal-mode-onboarding):
+
+1. Open the [Personal mode page](https://console.cloud.google.com/auth/overview/personal?apis=ws&clientType=desktop), signed in with the address you want to connect. It creates a project with the Gmail and Calendar APIs turned on and a client of type **Desktop app**.
+2. Agree to the terms and click **Continue**. In the window that opens, click **Download JSON**. Google shows the client secret only once.
+3. In Kayvni, load the downloaded `client_secret_….json` and sign in with the same address.
+
+A Personal mode client works only for the account that made it, so each further address gets its own client: in Settings → Účty, choose **Přidat účet Google…** and repeat the steps. Personal mode needs no app verification and doesn't make you sign in again every week.
+
+The manual way, for one client shared by several addresses of a Google Workspace organization:
+
+1. In [Google Cloud Console](https://console.cloud.google.com/projectcreate), create a project and [enable the Gmail and Calendar APIs](https://console.cloud.google.com/flows/enableapi?apiid=gmail.googleapis.com,calendar-json.googleapis.com).
+2. Under **Google Auth Platform**, fill in **Branding** (an app name is enough). Under **Audience**, choose **Internal**. (**External** works too, with each address added as a test user, but Google then asks you to sign in again every 7 days.)
+3. Under **Clients**, create a client of type **Desktop app** and download its JSON right away.
+4. In Kayvni, load the JSON. For each further address, choose **Mám jeden soubor pro všechny adresy** (one file for all addresses) in step 3 of the guide.
+
+If Kayvni says the Gmail or Calendar API is off, its **Zapnout v Google Cloud** button opens the page that turns them on in the client's project.
 
 ## Build from source
 

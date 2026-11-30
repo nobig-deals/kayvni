@@ -33,6 +33,12 @@ public enum GoogleError: Error, Equatable, LocalizedError {
         case .cancelled: "Přihlášení bylo zrušeno."
         }
     }
+
+    /// The Gmail or Calendar API is off in the project of the OAuth client.
+    public var isAPIDisabled: Bool {
+        guard case .http(403, let message) = self else { return false }
+        return message.contains("has not been used in project") || message.contains("it is disabled") || message.contains("SERVICE_DISABLED")
+    }
 }
 
 enum Form {

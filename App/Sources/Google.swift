@@ -17,6 +17,8 @@ final class GoogleService {
     var progress: [Int64: GmailSync.Progress] = [:]
     var lastSync: [Int64: Date] = [:]
     var errors: [Int64: String] = [:]
+    /// Accounts whose project still has the Gmail or Calendar API off, with the page that turns them on.
+    var apisOff: [Int64: URL] = [:]
     private var sessions: [Int64: GoogleSession] = [:]
     private var syncing: Set<Int64> = []
     private var loop: Task<Void, Never>?
@@ -29,22 +31,31 @@ final class GoogleService {
     // MARK: Setup
 
     /// Reads the OAuth client file downloaded from Google Cloud Console and keeps it in the Keychain.
+    /// It is the client for the next sign-in; each account keeps the client it signed in with.
     func importClient(_ url: URL) throws {
         let config = try GoogleClientConfig(downloaded: Data(contentsOf: url))
         Keychain.set("google-client", String(decoding: try JSONEncoder().encode(config), as: UTF8.self))
         self.config = config
     }
 
+    /// The client an account signed in with. A client made in Google's Personal mode works only for the
+    /// account that made it, so each account can have its own; accounts from before fall back to the shared one.
+    private func client(for email: String) -> GoogleClientConfig? {
+        Keychain.get("google-client:\(email.lowercased())").flatMap { try? JSONDecoder().decode(GoogleClientConfig.self, from: Data($0.utf8)) } ?? config
+    }
+
     /// Signs in in the browser and adds the account, or renews the sign-in of one already added.
-    func signIn() async throws -> Account {
-        guard let config else { throw GoogleError.auth("Nejdřív načti soubor OAuth klienta.") }
+    /// The hint preselects that address in Google's account picker.
+    func signIn(hint: String? = nil) async throws -> Account {
+        guard let config else { throw GoogleError.auth("Nejdřív načti soubor, který ti Google stáhl.") }
         signingIn = true
         defer { signingIn = false }
-        let grant = try await GoogleOAuth.authorize(config: config) { url in
+        let grant = try await GoogleOAuth.authorize(config: config, loginHint: hint) { url in
             Task { @MainActor in NSWorkspace.shared.open(url) }
         }
         guard !grant.email.isEmpty else { throw GoogleError.auth("Google neřekl, kdo se přihlásil.") }
         Keychain.set("google:\(grant.email.lowercased())", grant.refreshToken)
+        Keychain.set("google-client:\(grant.email.lowercased())", String(decoding: try JSONEncoder().encode(config), as: UTF8.self))
         let existing = try store.accounts().first { $0.kind == "gmail" && $0.email.caseInsensitiveCompare(grant.email) == .orderedSame }
         let account: Account
         if let existing {
@@ -59,8 +70,32 @@ final class GoogleService {
         let id = account.id!
         sessions[id] = GoogleSession(config: config, refreshToken: grant.refreshToken, accessToken: grant.accessToken, expiresAt: grant.expiresAt)
         errors[id] = nil
-        try? await prepare(account)
+        await check(account)
         return account
+    }
+
+    /// Reads the signature and calendars of a freshly signed-in account. A project with the Gmail or Calendar
+    /// API off fails here first, so the onboarding can offer to turn them on.
+    func check(_ account: Account) async {
+        guard let id = account.id else { return }
+        do {
+            try await prepare(account)
+            apisOff[id] = nil
+            if errors[id] != nil { errors[id] = nil }
+        } catch {
+            note(error, for: account)
+        }
+    }
+
+    /// Keeps a sync error for the account, in words that say what to do.
+    private func note(_ error: Error, for account: Account) {
+        guard let id = account.id else { return }
+        if let google = error as? GoogleError, google.isAPIDisabled, let client = client(for: account.email) {
+            apisOff[id] = client.enableAPIs
+            errors[id] = "V Google Cloud je ještě vypnutý Gmail nebo Kalendář. Zapni je a Kayvni to za minutu zkusí znovu."
+        } else {
+            errors[id] = error.localizedDescription
+        }
     }
 
     /// First things after sign-in: the Gmail signature and which calendars to show.
@@ -81,7 +116,7 @@ final class GoogleService {
     func session(for account: Account) -> GoogleSession? {
         guard let id = account.id else { return nil }
         if let s = sessions[id] { return s }
-        guard let config, let token = Keychain.get("google:\(account.email.lowercased())") else { return nil }
+        guard let config = client(for: account.email), let token = Keychain.get("google:\(account.email.lowercased())") else { return nil }
         let s = GoogleSession(config: config, refreshToken: token)
         sessions[id] = s
         return s
@@ -92,8 +127,10 @@ final class GoogleService {
         guard let id = account.id else { return }
         try store.removeAccount(id)
         Keychain.set("google:\(account.email.lowercased())", nil)
+        Keychain.set("google-client:\(account.email.lowercased())", nil)
         sessions[id] = nil
         errors[id] = nil
+        apisOff[id] = nil
         progress[id] = nil
         UserDefaults.standard.removeObject(forKey: "calendars.\(account.email.lowercased())")
     }
@@ -155,9 +192,10 @@ final class GoogleService {
             if calendars { try await syncCalendars(account) }
             lastSync[id] = Date()
             errors[id] = nil
+            apisOff[id] = nil
             if new > 0 || initial || calendars { onChange?(initial) }
         } catch {
-            errors[id] = error.localizedDescription
+            note(error, for: account)
         }
     }
 
@@ -176,7 +214,7 @@ final class GoogleService {
         guard let account = googleAccounts.first(where: { $0.id == accountId }) else { return }
         Task {
             do { try await syncCalendars(account); onChange?(false) }
-            catch { errors[accountId] = error.localizedDescription }
+            catch { note(error, for: account) }
         }
     }
 

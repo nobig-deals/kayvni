@@ -37,7 +37,7 @@ struct OnboardingView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .frame(width: 620, height: 560)
+        .frame(width: 620, height: 680)
         .background(.white)
         .font(.system(size: 13))
         .foregroundStyle(Theme.text)
@@ -119,45 +119,37 @@ private struct GoogleStep: View {
     @Environment(AppModel.self) private var model
     @State private var error: String?
     @State private var signIn: Task<Void, Never>?
+    /// The four setup steps show until the first account is in, and again for each further one:
+    /// a client made in Google's Personal mode works only for the address that made it.
+    @State private var adding = false
+    @State private var email = ""
+    @State private var opened = false
+    @State private var loaded: String?
+    @State private var reuse = false
+    @State private var dropping = false
+    @State private var checking: Set<Int64> = []
+
+    private var emailOK: Bool {
+        let parts = email.trimmingCharacters(in: .whitespaces).split(separator: "@")
+        return parts.count == 2 && parts[1].contains(".")
+    }
+    private var address: String? { emailOK ? email.trimmingCharacters(in: .whitespaces) : nil }
 
     var body: some View {
         let google = model.google
+        let setup = google.googleAccounts.isEmpty || adding
         StepPage(title: "Připoj Gmail a Google Kalendář",
-                 text: "Přihlásíš se v prohlížeči. Kayvni pak stáhne poštu za poslední dva měsíce a kalendář na čtyři měsíce dopředu.",
-                 canGoOn: !google.googleAccounts.isEmpty && !google.signingIn) {
+                 text: setup
+                    ? "Kayvni nemá vlastní přístup ke Gmailu. Vytvoříš mu ho jednou ve svém účtu Google, zabere to asi dvě minuty. Jdi popořadě."
+                    : "Kayvni stáhne poštu za poslední dva měsíce a kalendář na čtyři měsíce dopředu.",
+                 canGoOn: !google.googleAccounts.isEmpty && !google.signingIn && !adding && google.apisOff.isEmpty) {
             VStack(alignment: .leading, spacing: 14) {
-                if google.config == nil {
-                    clientSetup
+                ForEach(google.googleAccounts) { account in accountRow(account) }
+                if setup {
+                    guide
                 } else {
-                    ForEach(google.googleAccounts) { account in
-                        HStack(spacing: 10) {
-                            Circle().fill(Color(css: account.color)).frame(width: 10, height: 10)
-                            Text(account.email).font(.system(size: 14, weight: .medium))
-                            Spacer()
-                            Label("Připojeno", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.okText)
-                        }
-                        .padding(12)
-                        .background(Color.black.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    if google.signingIn {
-                        HStack(spacing: 10) {
-                            ProgressView().controlSize(.small)
-                            Text("Dokonči přihlášení v prohlížeči…").foregroundStyle(Theme.sec)
-                            Spacer()
-                            Button("Zrušit") { signIn?.cancel() }.buttonStyle(PillButtonStyle(prominent: false, small: true))
-                        }
-                    } else {
-                        Button {
-                            error = nil
-                            signIn = Task {
-                                do { _ = try await google.signIn(); model.reload(); google.start() }
-                                catch { if !Task.isCancelled { self.error = error.localizedDescription } }
-                            }
-                        } label: {
-                            Label(google.googleAccounts.isEmpty ? "Přihlásit se Googlem" : "Přidat další účet Google", systemImage: "person.crop.circle.badge.plus")
-                        }
-                        .buttonStyle(PillButtonStyle(prominent: google.googleAccounts.isEmpty))
-                    }
+                    Button { adding = true } label: { Label("Přidat další účet Google", systemImage: "person.crop.circle.badge.plus") }
+                        .buttonStyle(PillButtonStyle(prominent: false))
                 }
                 if let error { Text(error).foregroundStyle(Color(hex: 0xD92D20)).fixedSize(horizontal: false, vertical: true) }
                 Text("Pošta zůstává v tomhle Macu. Claudovi jde jen nová pošta z posledních 14 dní, a jen když zadáš jeho klíč.")
@@ -166,26 +158,185 @@ private struct GoogleStep: View {
         }
     }
 
-    private var clientSetup: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Jednorázově: OAuth klient z Google Cloud").font(.system(size: 14, weight: .semibold))
-            Text("Kayvni se ke Googlu přihlašuje přes tvého vlastního OAuth klienta typu Desktop app. Načti JSON, který sis u klienta stáhl z Google Cloud Console. Uloží se do Klíčenky a soubor pak můžeš smazat.")
-                .foregroundStyle(Theme.sec).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
-            Button { pickClient() } label: { Label("Načíst soubor klienta…", systemImage: "doc.badge.arrow.up") }
-                .buttonStyle(PillButtonStyle())
+    // MARK: The four steps
+
+    private var guide: some View {
+        let google = model.google
+        let haveFile = loaded != nil || reuse
+        let current = !emailOK ? 1 : !(opened || haveFile) ? 2 : !haveFile ? 3 : 4
+        return VStack(alignment: .leading, spacing: 18) {
+            SetupStep(number: 1, current: current, title: "Napiš adresu, kterou chceš připojit") {
+                TextField(String("jmeno@gmail.com"), text: $email)
+                    .textFieldStyle(.roundedBorder).font(.system(size: 13.5)).frame(maxWidth: 300)
+                    .textContentType(.emailAddress)
+            }
+            SetupStep(number: 2, current: current, title: "Vytvoř Kayvni přístup u Googlu") {
+                Button {
+                    NSWorkspace.shared.open(GoogleClientConfig.personalSetup(for: address))
+                    opened = true
+                } label: { Label("Otevřít stránku Googlu", systemImage: "arrow.up.forward.app") }
+                    .buttonStyle(PillButtonStyle(prominent: current == 2, small: true))
+                VStack(alignment: .leading, spacing: 5) {
+                    hint("Přihlas se adresou z\u{00A0}kroku 1. Napoprvé chce Google Cloud ještě zemi a souhlas s\u{00A0}podmínkami.")
+                    hint("Na stránce nic neměň: zaškrtni souhlas a klikni na Pokračovat (Continue).")
+                    hint("Ve vyskočeném okně klikni na Stáhnout JSON (Download JSON). Okno nezavírej dřív, podruhé ho Google nenabídne.")
+                }
+            }
+            SetupStep(number: 3, current: current, title: "Načti stažený soubor") {
+                dropZone
+                if adding, google.config != nil, loaded == nil, !reuse {
+                    Button("Mám jeden soubor pro všechny adresy (Google Workspace)") { reuse = true }
+                        .buttonStyle(.link).font(.system(size: 12))
+                }
+            }
+            SetupStep(number: 4, current: current, title: "Přihlas se") {
+                if google.signingIn {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("Dokonči přihlášení v prohlížeči…").foregroundStyle(Theme.sec)
+                        Button("Zrušit") { signIn?.cancel() }.buttonStyle(PillButtonStyle(prominent: false, small: true))
+                    }
+                    hint("Google hlásí chybu? Nejspíš jsi vybral jinou adresu než v kroku 1. Klikni na Zrušit a zkus to znovu.")
+                } else {
+                    Button { start() } label: { Label("Přihlásit se Googlem", systemImage: "person.crop.circle.badge.checkmark") }
+                        .buttonStyle(PillButtonStyle(prominent: current == 4, small: true))
+                        .disabled(!haveFile).opacity(haveFile ? 1 : 0.5)
+                    hint("V prohlížeči vyber \(address ?? "svou adresu"), nech zaškrtnutý Gmail i Kalendář a potvrď.")
+                }
+            }
+            Link("Nejde to? Ruční postup na GitHubu", destination: URL(string: "https://github.com/nobig-deals/kayvni#connect-google")!)
+                .font(.system(size: 12)).foregroundStyle(Theme.accentText)
         }
-        .padding(16)
-        .background(Theme.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var dropZone: some View {
+        HStack(spacing: 12) {
+            Image(systemName: loaded != nil ? "checkmark.circle.fill" : "doc.badge.arrow.up")
+                .font(.system(size: 20)).foregroundStyle(loaded != nil ? Theme.ok : Theme.sec)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(loaded.map { "Načteno: \($0)" } ?? "Přetáhni sem soubor ze Stažených")
+                    .font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                if loaded == nil {
+                    Text("Jmenuje se client_secret_….json").font(.system(size: 12)).foregroundStyle(Theme.ter)
+                }
+            }
+            Spacer(minLength: 8)
+            Button(loaded == nil ? "Vybrat soubor…" : "Jiný soubor…") { pickClient() }
+                .buttonStyle(PillButtonStyle(prominent: false, small: true))
+        }
+        .padding(12)
+        .background(dropping ? Theme.accent.opacity(0.06) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(dropping ? Theme.accent : Color.black.opacity(0.18),
+                                                                  style: StrokeStyle(lineWidth: 1, dash: loaded == nil ? [4, 3] : [])))
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let url = urls.first else { return false }
+            load(url)
+            return true
+        } isTargeted: { dropping = $0 }
+    }
+
+    private func hint(_ text: String) -> some View {
+        Text(text).font(.system(size: 12)).foregroundStyle(Theme.sec).lineSpacing(1.5).fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: Accounts
+
+    private func accountRow(_ account: Account) -> some View {
+        let google = model.google
+        let id = account.id ?? 0
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Circle().fill(Color(css: account.color)).frame(width: 10, height: 10)
+                Text(account.email).font(.system(size: 14, weight: .medium))
+                Spacer()
+                if google.apisOff[id] == nil {
+                    Label("Připojeno", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.okText)
+                } else {
+                    Label("Ještě jeden krok", systemImage: "exclamationmark.circle.fill").foregroundStyle(Theme.warnText)
+                }
+            }
+            if let url = google.apisOff[id] {
+                Text("Google má pro tenhle přístup vypnutý Gmail nebo Kalendář. Klikni na Zapnout, v Googlu potvrď Povolit (Enable) a pak tady Zkusit znovu.")
+                    .font(.system(size: 12)).foregroundStyle(Theme.sec).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("Zapnout v Google Cloud") { NSWorkspace.shared.open(url) }.buttonStyle(PillButtonStyle(small: true))
+                    Button("Zkusit znovu") {
+                        checking.insert(id)
+                        Task { await google.check(account); checking.remove(id); if google.apisOff[id] == nil { google.start() } }
+                    }
+                    .buttonStyle(PillButtonStyle(prominent: false, small: true)).disabled(checking.contains(id))
+                    if checking.contains(id) { ProgressView().controlSize(.small) }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.black.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: Actions
+
+    private func start() {
+        let google = model.google
+        error = nil
+        signIn = Task {
+            do {
+                _ = try await google.signIn(hint: address)
+                model.reload()
+                google.start()
+                adding = false; email = ""; opened = false; loaded = nil; reuse = false
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
     }
 
     private func pickClient() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-        panel.message = "Vyber JSON s OAuth klientem (Desktop app) z Google Cloud Console"
+        panel.message = "Vyber soubor client_secret_….json, který ti Google právě stáhl"
+        panel.prompt = "Načíst"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try model.google.importClient(url); error = nil }
-        catch { self.error = error.localizedDescription }
+        load(url)
+    }
+
+    private func load(_ url: URL) {
+        do {
+            try model.google.importClient(url)
+            loaded = url.lastPathComponent
+            reuse = false
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+/// One numbered setup step: a dot that turns into a check when done, the title, and what to do.
+private struct SetupStep<Content: View>: View {
+    let number: Int
+    let current: Int
+    let title: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        let done = number < current
+        HStack(alignment: .top, spacing: 12) {
+            ZStack {
+                Circle().fill(done ? Theme.ok : number == current ? Theme.accent : Color.black.opacity(0.08))
+                if done {
+                    Image(systemName: "checkmark").font(.system(size: 10.5, weight: .bold)).foregroundStyle(.white)
+                } else {
+                    Text("\(number)").font(.system(size: 12, weight: .semibold)).foregroundStyle(number == current ? Color.white : Theme.sec)
+                }
+            }
+            .frame(width: 22, height: 22)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(number > current ? Theme.sec : Theme.text)
+                    .padding(.top, 2)
+                content
+            }
+        }
     }
 }
 
