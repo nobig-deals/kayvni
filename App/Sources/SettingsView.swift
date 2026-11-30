@@ -13,7 +13,7 @@ struct SettingsView: View {
 
     var body: some View {
         TabView(selection: $tab) {
-            GeneralSettings().frame(height: 390)
+            GeneralSettings().frame(height: 560)
                 .tabItem { Label("Obecné", systemImage: "gearshape") }.tag("general")
             AccountSettings().frame(height: 480)
                 .tabItem { Label("Účty", systemImage: "at") }.tag("accounts")
@@ -36,6 +36,7 @@ struct SettingsView: View {
 
 private struct GeneralSettings: View {
     @Environment(AppModel.self) private var model
+    @Environment(Updater.self) private var updater
     @AppStorage("menuMail") private var menuMail = true
     @AppStorage("menuCalendar") private var menuCalendar = true
     @AppStorage("skipTrashConfirm") private var skipTrashConfirm = false
@@ -44,6 +45,7 @@ private struct GeneralSettings: View {
 
     var body: some View {
         @Bindable var model = model
+        @Bindable var updater = updater
         Form {
             Section {
                 Toggle("Otevřít po přihlášení", isOn: $openAtLogin)
@@ -74,6 +76,26 @@ private struct GeneralSettings: View {
             Section("Pošta") {
                 Toggle("Před smazáním se zeptat", isOn: Binding(get: { !skipTrashConfirm }, set: { skipTrashConfirm = !$0 }))
                 Toggle("Ukazovat panel s kontaktem", isOn: $model.showContact)
+            }
+
+            Section {
+                if updater.isAvailable {
+                    Toggle("Instalovat aktualizace automaticky", isOn: $updater.automatic)
+                }
+                LabeledContent("Verze") {
+                    HStack {
+                        Text(updater.version).textSelection(.enabled)
+                        if updater.isAvailable {
+                            Button("Zkontrolovat teď") { updater.check() }.disabled(!updater.canCheck)
+                        }
+                    }
+                }
+            } header: {
+                Text("Aktualizace")
+            } footer: {
+                Text(updater.isAvailable
+                     ? "Jednou denně se Kayvni podívá na GitHub, jestli nevyšla nová verze. Stáhne ji na pozadí a nainstaluje při ukončení."
+                     : "Tahle verze je sestavená ze zdrojového kódu, a proto se sama neaktualizuje.")
             }
         }
         .formStyle(.grouped)

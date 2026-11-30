@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct KayvniApp: App {
     @State private var model = AppModel()
+    @State private var updater = Updater()
     @AppStorage("menuMail") private var menuMail = true
     @AppStorage("menuCalendar") private var menuCalendar = true
 
@@ -20,6 +21,11 @@ struct KayvniApp: App {
         // A mail app opens its window at launch even when it was closed last time.
         .defaultLaunchBehavior(.presented)
         .commands {
+            CommandGroup(after: .appInfo) {
+                if updater.isAvailable {
+                    Button("Zkontrolovat aktualizace…") { updater.check() }.disabled(!updater.canCheck)
+                }
+            }
             CommandMenu("Ukázka") {
                 Button("Poslat si ukázkovou poštu") { model.simulateIncoming() }
                     .keyboardShortcut("i", modifiers: [.command, .shift]).disabled(!model.isDemo)
@@ -42,7 +48,7 @@ struct KayvniApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView().environment(model)
+            SettingsView().environment(model).environment(updater)
         }
     }
 }

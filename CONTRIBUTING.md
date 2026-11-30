@@ -24,7 +24,7 @@ See [Build from source](README.md#build-from-source). Run `swift test` before yo
 4. Write commit messages as [Conventional Commits](https://www.conventionalcommits.org/), for example `fix(sync): keep local edits when Google returns an older event`.
 5. Never commit keys, tokens, OAuth client files or real mail. Use `.example` domains in test and demo data.
 
-Releases, signing and notarization are done by the maintainers. Please don't change `App/project.yml` signing settings or `tools/install.sh` in a pull request.
+Releases, signing and notarization are done by the maintainers. Please don't change `App/project.yml` signing and update settings, `tools/install.sh` or `tools/release.sh` in a pull request.
 
 ## Licence
 

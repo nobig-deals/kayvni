@@ -7,6 +7,10 @@ options:
 packages:
   kayvni:
     path: ..
+  # Updates from GitHub Releases (tools/release.sh writes the appcast).
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.0
 targets:
   Kayvni:
     type: application
@@ -23,6 +27,16 @@ targets:
         product: NodAI
       - package: kayvni
         product: NodSync
+      - package: Sparkle
+    info:
+      path: Info.plist
+      properties:
+        # Empty in builds from source, so they never replace themselves with a release;
+        # tools/release.sh sets KAYVNI_FEED_URL.
+        SUFeedURL: $(KAYVNI_FEED_URL)
+        SUPublicEDKey: fyWombss49lpcLlxajl4mO3/GL4TIQXS32Wo94UVLic=
+        SUEnableAutomaticChecks: true
+        SUAutomaticallyUpdate: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: deals.nobig.kayvni
@@ -30,6 +44,7 @@ targets:
         SWIFT_VERSION: "6.0"
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+        KAYVNI_FEED_URL: ""
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         INFOPLIST_KEY_CFBundleDisplayName: Kayvni

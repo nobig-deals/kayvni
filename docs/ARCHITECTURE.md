@@ -133,6 +133,9 @@ swift build -c release --product nod-bench   # zátěžový test
 cd App && xcodegen generate && xcodebuild -project Kayvni.xcodeproj -scheme Kayvni -derivedDataPath ../.build/xcode build
 open .build/xcode/Build/Products/Debug/Kayvni.app
 tools/install.sh                             # podepsaná Release do /Applications
+tools/release.sh 0.2.0 [poznámky.txt]       # notarizace, DMG a zip, appcast, GitHub Release
 ```
 
-Ikona se kreslí skriptem `tools/make-icon.swift` (obálka, jejíž chlopeň je fajfka).
+Aktualizace: Sparkle 2 čte jednou denně `releases/latest/download/appcast.xml`, stáhne `Kayvni.zip` na pozadí a nainstaluje ho při ukončení. Feed mají jen buildy z `tools/release.sh` (`KAYVNI_FEED_URL`), takže build ze zdrojáků se sám nepřepíše. Aktualizace podepisuje EdDSA klíč `kayvni` v Klíčence; jeho veřejná půlka je `SUPublicEDKey` v `App/project.yml`. Bez něj už nainstalované kopie nové verze nepřijmou, takže musí mít zálohu.
+
+Ikona se kreslí skriptem `tools/make-icon.swift` (hlava nad šipkou a její světlá kopie o kus výš: právě kývla).

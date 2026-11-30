@@ -55,6 +55,7 @@ Early. It works with Gmail and Google Calendar; Microsoft 365 and IMAP are plann
 - Mail text goes to Claude marked as data, and Claude can only suggest. Every action is yours to confirm.
 - Google sign-in uses your own OAuth client (see below), so your mail stays between you and Google. Sign-in tokens are kept in the Keychain. Scopes: `gmail.modify`, `calendar`, `openid email profile`.
 - Dictation uses Apple's speech recognition, which may process audio on Apple's servers.
+- Release builds check GitHub once a day for a new version and update themselves ([Sparkle](https://sparkle-project.org), signed updates). You can turn off automatic installs in Settings. Builds from source don't check.
 
 ## Set up
 
