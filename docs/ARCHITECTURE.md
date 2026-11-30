@@ -34,6 +34,12 @@ Nativní macOS aplikace pro poštu a kalendář. Místo složek ukazuje, co kdo 
 
 Konverzace, která se od posledního třídění nezměnila, se znovu neposílá (otisk vstupu). Změna promptu zvedne `promptVersion` a staré výsledky se přepočítají.
 
+Prázdná odpověď (bez shrnutí nebo s návrhem bez popisku) se neuloží a jde na nový pokus. Prázdné výsledky uložené dřív vrátí do fronty `Store.requeueBlankTriage` při startu.
+
+Klik na konverzaci (nebo šipky, nebo otevření odjinud) ji označí jako přečtenou i v Gmailu. Automatický výběr po načtení nebo archivaci ne.
+
+Přepínač účtů vlevo se ukáže jen s víc než jedním účtem a jde schovat; účet se pak vybírá z hlavičky panelu. Vlastní fotka účtu leží jako čtverec 160 px v `photos/<id>.png` vedle databáze.
+
 ## Volání Claude API
 
 - `POST /v1/messages`, hlavička `anthropic-version: 2026-10-21`.

@@ -127,6 +127,8 @@ public struct ThreadRow: Codable, Sendable, Identifiable, Hashable, FetchableRec
     public var trashed: Bool
     public var chip: String?
     public var gist: String?
+    /// What a list shows: Claude's gist, or the subject while there is none.
+    public var title: String { gist.flatMap { $0.isEmpty ? nil : $0 } ?? subject }
     /// JSON of `Proposal`; nil once acted on or when Claude proposed nothing.
     public var proposal: String?
     public var actedAt: Int64?

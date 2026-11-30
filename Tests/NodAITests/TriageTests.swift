@@ -183,6 +183,29 @@ func setUp(_ script: [(Int, String, [String: String])], rules: String = "", mode
     #expect(try store.thread(id)?.state == nil)
 }
 
+@Test func aBlankAnswerIsRetriedNotShown() async throws {
+    let blank = #"{"state":"fyi","category":"notification","tone":"neutral","chip":"","gist":"","points":[],"topic":"","proposal":{"kind":"archive","label":"","short":"","summary":"","draft":"","why":"","after":"done"}}"#
+    let (engine, _, store, id) = try setUp([answer(blank), answer(goodTriage)])
+    await #expect(throws: ClaudeError.self) { try await engine.triage(threadId: id) }
+    #expect(try store.thread(id)?.state == nil)
+    #expect(try await engine.triage(threadId: id) == .saved)
+    #expect(try store.thread(id)?.title == "Radka chce harmonogram ještě před kickoffem")
+}
+
+@Test func aBlankResultSavedEarlierGoesBackToTheQueue() async throws {
+    let (engine, _, store, id) = try setUp([answer(goodTriage)])
+    let thread = try #require(try store.thread(id))
+    let hash = engine.buildRequest(thread: thread, messages: try store.messages(inThread: id), account: try store.accounts()[0],
+                                   knownTopics: [], now: Date()).inputHash
+    try store.saveTriage(TriageRecord(threadId: id, state: .fyi, chip: "", gist: "", points: [], proposal: nil, topic: nil,
+                                      model: "claude-opus-5-5", promptVersion: TriageEngine.promptVersion, inputHash: hash))
+    #expect(try store.thread(id)?.title == thread.subject)
+    #expect(try store.requeueBlankTriage() == 1)
+    #expect(try store.pendingTriageCount() == 1)
+    #expect(try await engine.triage(threadId: id) == .saved)
+    #expect(try store.requeueBlankTriage() == 0)
+}
+
 @Test func runPendingWorksThroughTheQueueAndParksFailures() async throws {
     let (engine, _, store, _) = try setUp([answer(goodTriage), answer("not json")])
     let account = try store.accounts()[0]

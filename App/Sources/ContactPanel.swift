@@ -24,7 +24,7 @@ struct ContactPanel: View {
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                                     Circle().fill(row.state == .me ? Theme.accent : Theme.warn).frame(width: 7, height: 7).offset(y: -1.5)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(row.gist ?? row.subject).lineLimit(3).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                                        Text(row.title).lineLimit(3).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                                         Text(row.state == .me ? "Čeká na tebe" : "Čekáš na \(pron.acc)").font(.system(size: 11.5))
                                             .foregroundStyle(row.state == .me ? Theme.accentText : Theme.warnText)
                                     }

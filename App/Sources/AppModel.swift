@@ -107,7 +107,14 @@ final class AppModel {
     var view: MainView = .mail
     /// Subjects of threads that still wait for the user; the calendar ties events to them.
     var waitingSubjects: Set<String> = []
-    var accounts: [Account] = []
+    var accounts: [Account] = [] { didSet { if accounts.map(\.id) != oldValue.map(\.id) { loadPhotos() } } }
+    /// Pictures the owner picked for the account switcher, by account id (AccountPhotos.swift).
+    var photos: [Int64: NSImage] = [:]
+    /// The owner folded the account switcher away. With a single account it is not shown at all.
+    var railFolded = UserDefaults.standard.bool(forKey: "railFolded") {
+        didSet { UserDefaults.standard.set(railFolded, forKey: "railFolded") }
+    }
+    var showsRail: Bool { accounts.count > 1 && !railFolded }
     /// Per account: how many threads wait for the user.
     var badges: [Int64: Int] = [:]
     var accountId: Int64? { didSet { if oldValue != accountId { reload(selectFirst: true) } } }
@@ -170,6 +177,7 @@ final class AppModel {
         do { store = try Store(path: dir.appending(path: "mail.sqlite").path) }
         catch { fatalError("Databázi se nepodařilo otevřít: \(error)") }
         try? store.requeueInterrupted()
+        try? store.requeueBlankTriage()
         calendar = CalendarModel(store: store)
         google = GoogleService(store: store)
         let args = ProcessInfo.processInfo.arguments
@@ -278,8 +286,15 @@ final class AppModel {
 
     /// Moves the selection in the list with the arrow keys.
     func move(_ delta: Int) {
-        guard let i = rows.firstIndex(where: { $0.id == selection }) else { selection = rows.first?.id; return }
-        selection = rows[max(0, min(rows.count - 1, i + delta))].id
+        guard let i = rows.firstIndex(where: { $0.id == selection }) else { if let id = rows.first?.id { show(id) }; return }
+        show(rows[max(0, min(rows.count - 1, i + delta))].id)
+    }
+
+    /// The owner picked a conversation: show it and mark it read, here and in Gmail.
+    /// The automatic pick after a reload or an archive does not count, so nothing turns read unseen.
+    func show(_ id: Int64) {
+        selection = id
+        if let row = try? store.thread(id), row.unreadCount > 0 { setRead(id, true) }
     }
 
     /// The user confirmed Claude's proposal for this thread.
@@ -679,7 +694,7 @@ final class AppModel {
         view = .mail
         search = ""
         box = .all
-        selection = id
+        show(id)
     }
 
     func openEvent(_ event: CalendarEvent) {

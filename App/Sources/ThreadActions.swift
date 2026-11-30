@@ -85,7 +85,7 @@ struct FeedbackSheet: View {
         let sender = (try? model.store.lastSender(threadId)).map { $0.name.isEmpty ? $0.address : $0.name } ?? row?.participants ?? ""
         VStack(alignment: .leading, spacing: 0) {
             Text("Kam to patří?").font(.system(size: 15, weight: .semibold))
-            Text(row?.gist ?? row?.subject ?? "").foregroundStyle(Theme.sec).fixedSize(horizontal: false, vertical: true).padding(.top, 3)
+            Text(row?.title ?? "").foregroundStyle(Theme.sec).fixedSize(horizontal: false, vertical: true).padding(.top, 3)
             if let ai {
                 Text("Claude zařadil: \(ai.state.title)\(ai.category.flatMap(MailCategory.init(rawValue:)).map { ", \($0.title)" } ?? "").")
                     .font(.system(size: 12.5)).foregroundStyle(Theme.sec).padding(.top, 8)

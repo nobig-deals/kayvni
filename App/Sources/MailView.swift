@@ -102,7 +102,7 @@ struct MailView: View {
         ThreadRowView(row: row, selected: row.id == model.selection,
                       account: model.accountId == nil && model.accounts.count > 1 ? model.accounts.first { $0.id == row.accountId } : nil)
             .id(row.id)
-            .onTapGesture { model.selection = row.id; listFocused = true }
+            .onTapGesture { model.show(row.id); listFocused = true }
             .contextMenu { ThreadMenu(row: row) }
             .onAppear { if row.id == model.rows.last?.id { model.loadMore() } }
     }
@@ -172,8 +172,9 @@ struct ThreadRowView: View {
                 Text(shortTime(row.lastDate))
             }
             .font(.system(size: 12.5)).foregroundStyle(soft)
-            Text(row.gist ?? row.subject).font(.system(size: 13, weight: row.unreadCount > 0 || row.gist != nil ? .semibold : .regular)).lineSpacing(1)
-                .fixedSize(horizontal: false, vertical: true)
+            // Bold only while unread, the way mail lists mark what is new; two lines keep the row short.
+            Text(row.title).font(.system(size: 13, weight: row.unreadCount > 0 ? .semibold : .regular)).lineSpacing(1)
+                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if row.isInQueue {
                     QueueStatus(row: row, selected: selected)
@@ -237,7 +238,7 @@ struct DetailPane: View {
                     if detail.row.isInQueue || detail.row.state == nil {
                         TriagePanel(row: detail.row).padding(.bottom, 14)
                     }
-                    Text(detail.row.gist ?? detail.row.subject)
+                    Text(detail.row.title)
                         .font(.system(size: 22, weight: .semibold)).tracking(-0.25)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)

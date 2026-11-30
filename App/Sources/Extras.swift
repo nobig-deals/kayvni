@@ -18,13 +18,13 @@ struct MenuBarView: View {
             ForEach(waiting) { row in
                 VStack(alignment: .leading, spacing: 0) {
                     Text("\(row.participants), \(shortTime(row.lastDate))").font(.system(size: 12)).foregroundStyle(.secondary)
-                    Text(row.gist ?? row.subject).font(.system(size: 13, weight: .semibold))
+                    Text(row.title).font(.system(size: 13, weight: .semibold))
                         .fixedSize(horizontal: false, vertical: true).padding(.top, 1).padding(.bottom, 7)
                     HStack(spacing: 6) {
                         if let proposal = row.proposal.flatMap({ try? JSONDecoder().decode(Proposal.self, from: Data($0.utf8)) }) {
                             Button(proposal.label) { model.confirm(row.id) }.buttonStyle(PillButtonStyle(small: true))
                         }
-                        Button("Otevřít") { model.view = .mail; model.box = .state(.me); model.selection = row.id; show() }
+                        Button("Otevřít") { model.view = .mail; model.box = .state(.me); model.show(row.id); show() }
                             .buttonStyle(PillButtonStyle(prominent: false, small: true))
                     }
                 }

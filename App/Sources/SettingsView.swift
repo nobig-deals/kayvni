@@ -144,6 +144,7 @@ private struct AccountSettings: View {
                             }
                         }
                     }
+                    AccountPhotoPicker(account: account)
                     HStack {
                         Button("Synchronizovat teď") { Task { await google.sync(account) } }
                         Spacer()

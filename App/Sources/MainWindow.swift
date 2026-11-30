@@ -18,9 +18,10 @@ struct RootView: View {
         HStack(spacing: 0) {
             // The status and the spend run under both the rail and the sidebar, with the room of both.
             VStack(spacing: 0) {
+                // The account switcher shows only with more than one account, and the owner can fold it away.
                 HStack(spacing: 0) {
-                    RailView().frame(width: 56)
-                    SidebarView().frame(width: 204)
+                    if model.showsRail { RailView().frame(width: 56).transition(.move(edge: .leading).combined(with: .opacity)) }
+                    SidebarView().frame(width: model.showsRail ? 204 : 260)
                 }
                 VStack(spacing: 0) {
                     SidebarSyncLine()
@@ -84,27 +85,34 @@ struct RailView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            chip(id: nil, color: Color.black.opacity(0.1), badge: 0, help: "Všechny účty") {
+            chip(id: nil, badge: 0, help: "Všechny účty") {
                 Image(systemName: "square.stack.3d.up").font(.system(size: 14)).foregroundStyle(Theme.text)
+                    .frame(width: 34, height: 34).background(Color.black.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
             }
             ForEach(model.accounts) { account in
-                chip(id: account.id, color: Color(css: account.color), badge: model.badges[account.id ?? 0] ?? 0, help: account.name) {
-                    Text(String(account.name.prefix(1))).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
-                }
+                chip(id: account.id, badge: model.badges[account.id ?? 0] ?? 0, help: account.name) { AccountAvatar(account: account) }
+                    .contextMenu {
+                        Button("Změnit fotku…") { model.pickPhoto(for: account.id ?? 0) }
+                        if model.photos[account.id ?? 0] != nil { Button("Odebrat fotku") { model.removePhoto(for: account.id ?? 0) } }
+                    }
             }
             Spacer()
+            Button { withAnimation(.easeOut(duration: 0.2)) { model.railFolded = true } } label: {
+                Image(systemName: "chevron.left.2").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.sec)
+                    .frame(width: 34, height: 26).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Schovat přepínač účtů. Vrátíš ho kliknutím na název účtu nahoře.")
         }
-        .padding(.top, 50)
+        .padding(.top, 50).padding(.bottom, 6)
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
         .gesture(WindowDragGesture())
     }
 
-    private func chip(id: Int64?, color: Color, badge: Int, help: String, @ViewBuilder label: () -> some View) -> some View {
+    private func chip(id: Int64?, badge: Int, help: String, @ViewBuilder label: () -> some View) -> some View {
         Button { model.accountId = id } label: {
             label()
-                .frame(width: 34, height: 34)
-                .background(color, in: RoundedRectangle(cornerRadius: 10))
                 .overlay {
                     if model.accountId == id {
                         RoundedRectangle(cornerRadius: 13).strokeBorder(Theme.accent, lineWidth: 2).padding(-4)
@@ -129,15 +137,10 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(model.account?.name ?? "Všechny účty").font(.system(size: 15, weight: .semibold))
-                Text(model.account.map { $0.kind == "demo" ? "Ukázkový účet" : $0.email } ?? plural(model.accounts.count, "účet", "účty", "účtů"))
-                    .font(.system(size: 11.5)).foregroundStyle(Theme.sec)
-            }
-            .padding(.horizontal, 8).padding(.bottom, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .gesture(WindowDragGesture())
+            AccountHeader()
+                .padding(.bottom, 12)
+                .contentShape(Rectangle())
+                .gesture(WindowDragGesture())
 
             if model.view == .mail {
                 QueueRow()
@@ -163,6 +166,84 @@ struct SidebarView: View {
             Spacer()
         }
         .padding(.top, 50).padding(.horizontal, 8).padding(.bottom, 10)
+    }
+
+    /// The account on top of the sidebar. With more accounts it opens a list to switch, and folds or unfolds the switcher.
+    private struct AccountHeader: View {
+        @Environment(AppModel.self) private var model
+        @State private var choosing = false
+
+        var body: some View {
+            // With one account there is nothing to switch: the header names it.
+            let shown = model.account ?? (model.accounts.count == 1 ? model.accounts.first : nil)
+            let label = HStack(spacing: 9) {
+                if !model.showsRail, let shown { AccountAvatar(account: shown, size: 28) }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(shown?.name ?? "Všechny účty").font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                    Text(shown.map { $0.kind == "demo" ? "Ukázkový účet" : $0.email } ?? plural(model.accounts.count, "účet", "účty", "účtů"))
+                        .font(.system(size: 11.5)).foregroundStyle(Theme.sec).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                if model.accounts.count > 1 {
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.sec)
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if model.accounts.count > 1 {
+                Button { choosing = true } label: { label.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $choosing, arrowEdge: .bottom) { list }
+            } else {
+                label
+            }
+        }
+
+        private var list: some View {
+            VStack(alignment: .leading, spacing: 2) {
+                pick(nil) {
+                    Image(systemName: "square.stack.3d.up").font(.system(size: 12)).frame(width: 24, height: 24)
+                        .background(Color.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                    Text("Všechny účty")
+                }
+                ForEach(model.accounts) { account in
+                    pick(account.id) {
+                        AccountAvatar(account: account, size: 24)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(account.name)
+                            Text(account.email).font(.system(size: 11)).foregroundStyle(Theme.sec)
+                        }
+                        Spacer(minLength: 8)
+                        if let badge = model.badges[account.id ?? 0], badge > 0 { Text("\(badge)").foregroundStyle(Theme.sec) }
+                    }
+                }
+                Divider().padding(.vertical, 4)
+                Button {
+                    choosing = false
+                    withAnimation(.easeOut(duration: 0.2)) { model.railFolded.toggle() }
+                } label: {
+                    Label(model.railFolded ? "Ukázat přepínač účtů vlevo" : "Schovat přepínač účtů vlevo",
+                          systemImage: model.railFolded ? "sidebar.left" : "chevron.left.2")
+                        .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 28, alignment: .leading).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(8).frame(width: 260)
+        }
+
+        private func pick(_ id: Int64?, @ViewBuilder content: () -> some View) -> some View {
+            Button {
+                model.accountId = id
+                choosing = false
+            } label: {
+                HStack(spacing: 9) { content() }
+                    .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    .background(model.accountId == id ? Theme.pick : .clear, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     /// "Příchozí": new mail on its way through Claude, with a spinner while Claude reads.

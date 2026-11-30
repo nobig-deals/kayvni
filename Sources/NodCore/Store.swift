@@ -691,6 +691,22 @@ public final class Store: Sendable {
         }
     }
 
+    /// Results Claude left blank (no gist) go back to the queue; the cleared hash makes the next run ask again.
+    @discardableResult
+    public func requeueBlankTriage() throws -> Int {
+        try db.write { db in
+            let ids = try Int64.fetchAll(db, sql: "SELECT threadId FROM triage WHERE gist = ''")
+            for id in ids {
+                try db.execute(sql: "UPDATE triage SET inputHash = '' WHERE threadId = ?", arguments: [id])
+                try db.execute(sql: """
+                    INSERT INTO ai_job(kind, threadId, priority) VALUES ('triage', ?, 10)
+                    ON CONFLICT(kind, threadId) DO UPDATE SET status = 'pending', attempts = 0, runAfter = 0, error = NULL, priority = 10
+                    """, arguments: [id])
+            }
+            return ids.count
+        }
+    }
+
     /// Jobs left as running by a run that did not finish (the app quit mid-call) go back to the queue.
     public func requeueInterrupted() throws {
         try db.write { try $0.execute(sql: "UPDATE ai_job SET status = 'pending' WHERE status = 'running'") }
