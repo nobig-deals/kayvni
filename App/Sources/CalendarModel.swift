@@ -70,6 +70,11 @@ final class CalendarModel {
     var lastDeleted: CalendarEvent?
     /// Called with the account after an event was saved or deleted, so a Google calendar gets the change.
     var onChange: (@MainActor (Int64) -> Void)?
+    /// Saturday and Sunday in the week. On by default: a weekend birthday or trip should not go unseen.
+    var showWeekend = UserDefaults.standard.object(forKey: "calendarWeekend") == nil ? true : UserDefaults.standard.bool(forKey: "calendarWeekend") {
+        didSet { UserDefaults.standard.set(showWeekend, forKey: "calendarWeekend") }
+    }
+    var dayCount: Int { showWeekend ? 7 : 5 }
 
     /// Monday of the week on screen.
     var monday: Date
@@ -124,7 +129,9 @@ final class CalendarModel {
     /// Observations about the week on screen, worked out from its events: what is not ready,
     /// what waits for an answer, what collides, where the load and the free time are.
     func insights(waiting: Set<String>) -> [Insight] {
-        let shown = events.filter { !hiddenAccounts.contains($0.accountId) }
+        // Out of office, working location and birthdays are no work to do, so they don't count as clashes or load.
+        let all = events.filter { !hiddenAccounts.contains($0.accountId) && !$0.allDay }
+        let shown = all.filter { $0.kind.takesTime }
         var out: [Insight] = []
         for e in shown {
             if let need = extras(e).need, waiting.contains(need.subject) {
@@ -134,23 +141,27 @@ final class CalendarModel {
         for e in shown where e.status == "tentative" {
             out.append(Insight(id: "inv-\(e.id ?? 0)", kind: .invitation, text: "Pozvánka čeká na odpověď: \(e.title).", target: "e\(e.id ?? 0)"))
         }
-        for (i, a) in shown.enumerated() {
-            for b in shown.dropFirst(i + 1) where a.start < b.end && b.start < a.end {
+        let meetings = shown.filter { $0.kind != .focusTime }
+        for (i, a) in meetings.enumerated() {
+            for b in meetings.dropFirst(i + 1) where a.start < b.end && b.start < a.end {
                 out.append(Insight(id: "clash-\(a.id ?? 0)-\(b.id ?? 0)", kind: .clash, text: "Kryjí se: \(a.title) a \(b.title).", target: "e\(b.id ?? 0)"))
             }
         }
-        let inDay = ["v pondělí", "v úterý", "ve středu", "ve čtvrtek", "v pátek"], dayName = ["pondělí", "úterý", "středa", "čtvrtek", "pátek"]
-        let byDay = (0..<5).map { d in shown.filter { day($0.start) == d } }
+        let inDay = ["v pondělí", "v úterý", "ve středu", "ve čtvrtek", "v pátek", "v sobotu", "v neděli"]
+        let dayName = ["pondělí", "úterý", "středa", "čtvrtek", "pátek", "sobota", "neděle"]
+        let byDay = (0..<7).map { d in shown.filter { day($0.start) == d } }
         let load = byDay.map { $0.reduce(0) { $0 + Int($1.end - $1.start) / 60 } }
         if let busiest = load.indices.max(by: { load[$0] < load[$1] }), load[busiest] > 0 {
             let h = load[busiest] / 60, m = load[busiest] % 60
             out.append(Insight(id: "busy", kind: .note, text: "Nejvíc toho máš \(inDay[busiest]): \(plural(byDay[busiest].count, "událost", "události", "událostí")), \(h > 0 ? "\(h) h " : "")\(m > 0 ? "\(m) min" : "")".trimmingCharacters(in: .whitespaces) + "."))
         }
-        // Longest stretch without anything between 9:00 and 17:00, from today on.
+        // Longest stretch without anything between 9:00 and 17:00 on a working day, from today on.
+        // Time out of office is not free time.
         var best: (day: Int, from: Int, to: Int)?
         for d in 0..<5 where !isThisWeek || d >= today {
             var cursor = max(9 * 60, isThisWeek && d == today ? nowMinutes : 0)
-            let spans = byDay[d].map { (minutes($0.start), minutes($0.end)) }.sorted { $0.0 < $1.0 } + [(17 * 60, 17 * 60)]
+            let away = all.filter { $0.kind == .outOfOffice && day($0.start) == d }
+            let spans = (byDay[d] + away).map(span).sorted { $0.0 < $1.0 } + [(17 * 60, 17 * 60)]
             for (s, e) in spans {
                 let gapEnd = min(s, 17 * 60)
                 if gapEnd - cursor > (best.map { $0.to - $0.from } ?? 89) { best = (d, cursor, gapEnd) }
@@ -180,7 +191,11 @@ final class CalendarModel {
     func when(_ e: CalendarEvent) -> String { "\(dayLabel(day(e.start))), \(Self.clock(minutes(e.start)))–\(Self.clock(minutes(e.end)))" }
     var weekTitle: String {
         let f = Date.FormatStyle(locale: Theme.cs)
-        return "\(Calendar.current.component(.day, from: date(0))).–\(date(4).formatted(f.day().month(.wide)))"
+        let first = date(0), last = date(dayCount - 1)
+        if Calendar.current.component(.month, from: first) != Calendar.current.component(.month, from: last) {
+            return "\(first.formatted(f.day().month(.wide))) – \(last.formatted(f.day().month(.wide)))"
+        }
+        return "\(Calendar.current.component(.day, from: first)).–\(last.formatted(f.day().month(.wide)))"
     }
     static func clock(_ minutes: Int) -> String { "\(minutes / 60):" + String(format: "%02d", minutes % 60) }
 
@@ -222,10 +237,65 @@ final class CalendarModel {
     }
 
     var pendingInvitations: Int { events.filter { $0.status == "tentative" }.count }
-    /// Today's events that have not started yet, soonest first.
+    /// Today's meetings and focus time that have not started yet, soonest first.
     var restOfToday: [CalendarEvent] {
         let now = Int64(Date().timeIntervalSince1970)
-        return events.filter { day($0.start) == today && $0.start > now }
+        return events.filter { !$0.allDay && $0.kind.takesTime && day($0.start) == today && $0.start > now }
+    }
+    /// Today's status: where the owner works, time off, birthdays and other whole-day entries.
+    var todayStatus: [CalendarEvent] {
+        events.filter { e in (e.allDay || e.kind == .outOfOffice) && covers(e, day: today)
+            && !(e.kind == .outOfOffice && !e.allDay && e.end <= Int64(Date().timeIntervalSince1970)) }
+    }
+
+    // MARK: Laying out the week
+
+    /// Whole-day entries that cover the day, working location first, then the rest by title.
+    func allDay(_ d: Int) -> [CalendarEvent] {
+        events.filter { $0.allDay && covers($0, day: d) }
+            .sorted { ($0.kind.isWorkingLocation ? 0 : 1, $0.title) < ($1.kind.isWorkingLocation ? 0 : 1, $1.title) }
+    }
+
+    func covers(_ e: CalendarEvent, day d: Int) -> Bool {
+        let from = timestamp(day: d, minutes: 0), to = timestamp(day: d + 1, minutes: 0)
+        return e.start < to && e.end > from
+    }
+
+    /// Start and end of a timed event in minutes of its first day; one that runs past midnight ends at 24:00.
+    func span(_ e: CalendarEvent) -> (Int, Int) {
+        let s = minutes(e.start)
+        return (s, day(e.end) > day(e.start) ? 24 * 60 : max(minutes(e.end), s))
+    }
+
+    /// The hours the week grid shows: at least 8 to 18, stretched to whole hours around the earliest and latest event.
+    var gridStart: Int {
+        let starts = events.filter { !$0.allDay && day($0.start) >= 0 && day($0.start) < dayCount }.map { span($0).0 }
+        return min(Self.dayStart, (starts.min() ?? Self.dayStart) / 60 * 60)
+    }
+    var gridEnd: Int {
+        let ends = events.filter { !$0.allDay && day($0.start) >= 0 && day($0.start) < dayCount }.map { span($0).1 }
+        return max(Self.dayEnd, min(24 * 60, ((ends.max() ?? Self.dayEnd) + 59) / 60 * 60))
+    }
+
+    /// Side-by-side places for overlapping blocks: for each key its lane and how many lanes its group needs.
+    static func lanes(_ spans: [(key: String, start: Int, end: Int)]) -> [String: (lane: Int, of: Int)] {
+        var out: [String: (lane: Int, of: Int)] = [:]
+        var group: [(key: String, lane: Int)] = [], laneEnds: [Int] = [], groupEnd = Int.min
+        func close() {
+            for g in group { out[g.key] = (g.lane, laneEnds.count) }
+            group = []; laneEnds = []
+        }
+        for s in spans.sorted(by: { ($0.start, -$0.end, $0.key) < ($1.start, -$1.end, $1.key) }) {
+            if s.start >= groupEnd { close(); groupEnd = Int.min }
+            // A block is drawn at least 20 minutes tall, so a shorter one still needs its own lane.
+            let end = max(s.end, s.start + 20)
+            let lane = laneEnds.firstIndex { $0 <= s.start } ?? laneEnds.count
+            if lane == laneEnds.count { laneEnds.append(end) } else { laneEnds[lane] = end }
+            group.append((s.key, lane))
+            groupEnd = max(groupEnd, end)
+        }
+        close()
+        return out
     }
 
     // MARK: Changing events

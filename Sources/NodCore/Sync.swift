@@ -54,18 +54,19 @@ extension Store {
                 seen.insert(pid)
                 let existing = try Row.fetchOne(db, sql: "SELECT id, dirty FROM event WHERE accountId = ? AND providerId = ?", arguments: [accountId, pid])
                 if let existing, (existing["dirty"] as Int) == 1 { continue }
-                let args: StatementArguments = [accountId, pid, e.title, e.start, e.end, e.location, e.notes, e.video, e.videoURL, e.status]
+                let args: StatementArguments = [accountId, pid, e.title, e.start, e.end, e.location, e.notes, e.video, e.videoURL, e.status,
+                                                e.kind.rawValue, e.allDay]
                 if let existing {
                     let id: Int64 = existing["id"]
                     try db.execute(sql: """
                         UPDATE event SET accountId = ?, providerId = ?, title = ?, start = ?, end = ?, location = ?, notes = ?, video = ?,
-                                         videoURL = ?, status = ?, dirty = 0, deleted = 0 WHERE id = ?
+                                         videoURL = ?, status = ?, kind = ?, allDay = ?, dirty = 0, deleted = 0 WHERE id = ?
                         """, arguments: args + [id])
                     e.id = id
                 } else {
                     try db.execute(sql: """
-                        INSERT INTO event(accountId, providerId, title, start, end, location, notes, video, videoURL, status, dirty)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        INSERT INTO event(accountId, providerId, title, start, end, location, notes, video, videoURL, status, kind, allDay, dirty)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                         """, arguments: args)
                     e.id = db.lastInsertedRowID
                 }
@@ -92,15 +93,7 @@ extension Store {
     public func pendingEvents(accountId: Int64) throws -> [(event: CalendarEvent, deleted: Bool)] {
         try db.read { db in
             let rows = try Row.fetchAll(db, sql: "SELECT * FROM event WHERE accountId = ? AND dirty = 1 ORDER BY id", arguments: [accountId])
-            return try rows.map { r in
-                let id: Int64 = r["id"]
-                let attendees = try Row.fetchAll(db, sql: "SELECT name, email, response FROM event_attendee WHERE eventId = ? ORDER BY position", arguments: [id])
-                    .map { Attendee(name: $0["name"], email: $0["email"], response: $0["response"]) }
-                let e = CalendarEvent(id: id, accountId: r["accountId"], providerId: r["providerId"], title: r["title"], start: r["start"], end: r["end"],
-                                      location: r["location"], latitude: r["latitude"], longitude: r["longitude"], notes: r["notes"],
-                                      video: r["video"], videoURL: r["videoURL"], status: r["status"], attendees: attendees, threadId: r["threadId"])
-                return (event: e, deleted: (r["deleted"] as Int) == 1)
-            }
+            return try zip(Self.events(rows, db), rows).map { (event: $0, deleted: ($1["deleted"] as Int) == 1) }
         }
     }
 

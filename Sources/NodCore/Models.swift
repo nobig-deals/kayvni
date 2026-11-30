@@ -343,13 +343,29 @@ public struct CalendarEvent: Codable, Sendable, Identifiable, Hashable {
     public var attendees: [Attendee]
     /// The conversation the event was added from, when it came from Claude's proposal.
     public var threadId: Int64?
+    /// What kind of entry Google says it is. Out of office, working location and birthdays are not meetings,
+    /// so the week draws them differently and leaves them out of clashes and free time.
+    public var kind: Kind
+    /// A whole-day entry: `start` and `end` are local midnights, `end` exclusive.
+    public var allDay: Bool
+
+    /// Google Calendar's `eventType`, with the working location split by where the owner works.
+    public enum Kind: String, Codable, Sendable, Hashable {
+        case event, focusTime, outOfOffice, workingHome, workingOffice, workingElsewhere, birthday, fromGmail
+
+        public var isWorkingLocation: Bool { self == .workingHome || self == .workingOffice || self == .workingElsewhere }
+        /// Something the owner attends or blocks time for, as opposed to a status or a reminder.
+        public var takesTime: Bool { self == .event || self == .fromGmail || self == .focusTime }
+    }
 
     public init(id: Int64? = nil, accountId: Int64, providerId: String? = nil, title: String, start: Int64, end: Int64, location: String = "",
                 latitude: Double? = nil, longitude: Double? = nil, notes: String = "", video: String = "",
-                videoURL: String? = nil, status: String = "confirmed", attendees: [Attendee] = [], threadId: Int64? = nil) {
+                videoURL: String? = nil, status: String = "confirmed", attendees: [Attendee] = [], threadId: Int64? = nil,
+                kind: Kind = .event, allDay: Bool = false) {
         self.id = id; self.accountId = accountId; self.providerId = providerId; self.title = title; self.start = start; self.end = end
         self.location = location; self.latitude = latitude; self.longitude = longitude; self.notes = notes
         self.video = video; self.videoURL = videoURL; self.status = status; self.attendees = attendees; self.threadId = threadId
+        self.kind = kind; self.allDay = allDay
     }
 }
 

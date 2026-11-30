@@ -15,6 +15,10 @@ enum Theme {
     static let side = Color(hex: 0xE9EAEF)
     static let hover = Color.black.opacity(0.05)
     static let pick = Color.black.opacity(0.085)
+    /// Saturday and Sunday columns in the week.
+    static let weekend = Color.black.opacity(0.022)
+    /// Time out of office in the calendar.
+    static let away = Color(hex: 0xEDEDEF)
     static let cs = Locale(identifier: "cs_CZ")
 }
 

@@ -55,6 +55,17 @@ public struct GoogleCalendarAPI: Sendable {
         public var end: Time?
         public var attendees: [Person]?
         public var hangoutLink: String?
+        /// "default", "focusTime", "outOfOffice", "workingLocation", "birthday" or "fromGmail".
+        public var eventType: String?
+        public var workingLocationProperties: WorkingLocation?
+
+        public struct WorkingLocation: Codable, Sendable {
+            public struct Place: Codable, Sendable { public var label: String? }
+            /// "homeOffice", "officeLocation" or "customLocation".
+            public var type: String?
+            public var officeLocation: Place?
+            public var customLocation: Place?
+        }
     }
 
     /// Single events (recurring ones expanded) that overlap the window.
@@ -94,12 +105,16 @@ public struct GoogleCalendarAPI: Sendable {
     }
 
     static func body(_ e: CalendarEvent) -> [String: Any] {
+        // A whole-day entry keeps Google's date form; a dateTime would turn it into a timed event.
+        func time(_ ts: Int64) -> [String: String] {
+            e.allDay ? ["date": day(ts)] : ["dateTime": stamp(Date(timeIntervalSince1970: TimeInterval(ts)))]
+        }
         var body: [String: Any] = [
             "summary": e.title,
             "description": e.notes,
             "location": e.location,
-            "start": ["dateTime": stamp(Date(timeIntervalSince1970: TimeInterval(e.start)))],
-            "end": ["dateTime": stamp(Date(timeIntervalSince1970: TimeInterval(e.end)))],
+            "start": time(e.start),
+            "end": time(e.end),
         ]
         let people = e.attendees.filter { $0.email.contains("@") }
         if !people.isEmpty { body["attendees"] = people.map { ["email": $0.email, "displayName": $0.name] } }
@@ -110,6 +125,19 @@ public struct GoogleCalendarAPI: Sendable {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
         return f.string(from: date)
+    }
+
+    /// "2026-12-24" as the local midnight that starts the day.
+    static func parseDay(_ text: String?) -> Int64? {
+        let parts = (text ?? "").split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3,
+              let date = Calendar.current.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) else { return nil }
+        return Int64(date.timeIntervalSince1970)
+    }
+
+    static func day(_ ts: Int64) -> String {
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: TimeInterval(ts)))
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
     }
 
     static func parse(_ text: String?) -> Int64? {
@@ -123,21 +151,51 @@ public struct GoogleCalendarAPI: Sendable {
 }
 
 public enum GoogleEventMapper {
-    /// A Google event as the app stores it, or nil for what the week view does not show yet:
-    /// cancelled events, all-day events, and invitations the owner declined.
+    /// A Google event as the app stores it, or nil for what the week view leaves out:
+    /// cancelled events and invitations the owner declined.
     public static func event(_ g: GoogleCalendarAPI.Event, calendarId: String, accountId: Int64) -> CalendarEvent? {
-        guard g.status != "cancelled", let id = g.id,
-              let start = GoogleCalendarAPI.parse(g.start?.dateTime), let end = GoogleCalendarAPI.parse(g.end?.dateTime) else { return nil }
+        guard g.status != "cancelled", let id = g.id else { return nil }
+        // Whole-day entries (birthdays, a working location, a day off) come with a date instead of a dateTime.
+        let allDay = g.start?.dateTime == nil
+        guard let start = allDay ? GoogleCalendarAPI.parseDay(g.start?.date) : GoogleCalendarAPI.parse(g.start?.dateTime),
+              let end = allDay ? GoogleCalendarAPI.parseDay(g.end?.date) : GoogleCalendarAPI.parse(g.end?.dateTime) else { return nil }
+        let kind = kind(g)
         let me = g.attendees?.first { $0.isSelf == true }
         if me?.responseStatus == "declined" { return nil }
         let attendees = (g.attendees ?? []).filter { $0.isSelf != true }.map { p in
             Attendee(name: p.displayName ?? p.email ?? "", email: p.email ?? "",
                      response: p.responseStatus == "accepted" ? "accepted" : p.responseStatus == "declined" ? "declined" : "pending")
         }
-        return CalendarEvent(accountId: accountId, providerId: "\(calendarId)|\(id)", title: g.summary ?? "(bez názvu)", start: start, end: end,
-                             location: g.location ?? "", notes: g.description.map(HTMLText.plain) ?? "",
+        let place = g.workingLocationProperties.flatMap { $0.officeLocation?.label ?? $0.customLocation?.label }
+        let fallback = switch kind {
+        case .workingHome: "Z domova"
+        case .workingOffice: "V kanceláři"
+        case .workingElsewhere: "Jinde"
+        case .outOfOffice: "Mimo kancelář"
+        case .focusTime: "Soustředění"
+        default: "(bez názvu)"
+        }
+        return CalendarEvent(accountId: accountId, providerId: "\(calendarId)|\(id)", title: g.summary ?? place ?? fallback, start: start, end: end,
+                             location: g.location ?? place ?? "", notes: g.description.map(HTMLText.plain) ?? "",
                              video: g.hangoutLink == nil ? "" : "meet", videoURL: g.hangoutLink,
-                             status: me?.responseStatus == "needsAction" ? "tentative" : "confirmed", attendees: attendees)
+                             status: me?.responseStatus == "needsAction" ? "tentative" : "confirmed", attendees: attendees,
+                             kind: kind, allDay: allDay)
+    }
+
+    static func kind(_ g: GoogleCalendarAPI.Event) -> CalendarEvent.Kind {
+        switch g.eventType {
+        case "focusTime": .focusTime
+        case "outOfOffice": .outOfOffice
+        case "birthday": .birthday
+        case "fromGmail": .fromGmail
+        case "workingLocation":
+            switch g.workingLocationProperties?.type {
+            case "homeOffice": .workingHome
+            case "officeLocation": .workingOffice
+            default: .workingElsewhere
+            }
+        default: .event
+        }
     }
 
     /// "calendarId|eventId" back to its parts.

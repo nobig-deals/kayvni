@@ -531,17 +531,18 @@ public final class Store: Sendable {
         try db.write { db in
             var e = event
             let args: StatementArguments = [e.accountId, e.providerId, e.title, e.start, e.end, e.location, e.latitude, e.longitude,
-                                            e.notes, e.video, e.videoURL, e.status, e.threadId]
+                                            e.notes, e.video, e.videoURL, e.status, e.threadId, e.kind.rawValue, e.allDay]
             if let id = e.id {
                 try db.execute(sql: """
                     UPDATE event SET accountId = ?, providerId = ?, title = ?, start = ?, end = ?, location = ?, latitude = ?, longitude = ?,
-                                     notes = ?, video = ?, videoURL = ?, status = ?, threadId = ?, dirty = 1 WHERE id = ?
+                                     notes = ?, video = ?, videoURL = ?, status = ?, threadId = ?, kind = ?, allDay = ?, dirty = 1 WHERE id = ?
                     """, arguments: args + [id])
                 try db.execute(sql: "DELETE FROM event_attendee WHERE eventId = ?", arguments: [id])
             } else {
                 try db.execute(sql: """
-                    INSERT INTO event(accountId, providerId, title, start, end, location, latitude, longitude, notes, video, videoURL, status, threadId)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO event(accountId, providerId, title, start, end, location, latitude, longitude, notes, video, videoURL, status, threadId,
+                                      kind, allDay)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, arguments: args)
                 e.id = db.lastInsertedRowID
             }
@@ -579,14 +580,16 @@ public final class Store: Sendable {
         }
     }
 
-    private static func events(_ rows: [Row], _ db: Database) throws -> [CalendarEvent] {
+    /// Events from `SELECT * FROM event` rows, with their attendees.
+    static func events(_ rows: [Row], _ db: Database) throws -> [CalendarEvent] {
             try rows.map { r in
                 let id: Int64 = r["id"]
                 let attendees = try Row.fetchAll(db, sql: "SELECT name, email, response FROM event_attendee WHERE eventId = ? ORDER BY position", arguments: [id])
                     .map { Attendee(name: $0["name"], email: $0["email"], response: $0["response"]) }
                 return CalendarEvent(id: id, accountId: r["accountId"], providerId: r["providerId"], title: r["title"], start: r["start"], end: r["end"],
                                      location: r["location"], latitude: r["latitude"], longitude: r["longitude"], notes: r["notes"],
-                                     video: r["video"], videoURL: r["videoURL"], status: r["status"], attendees: attendees, threadId: r["threadId"])
+                                     video: r["video"], videoURL: r["videoURL"], status: r["status"], attendees: attendees, threadId: r["threadId"],
+                                     kind: CalendarEvent.Kind(rawValue: r["kind"]) ?? .event, allDay: r["allDay"])
             }
     }
 

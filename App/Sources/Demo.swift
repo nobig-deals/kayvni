@@ -178,10 +178,16 @@ enum Demo {
         iso.timeZone = .current
         let monday = Int64((iso.dateInterval(of: .weekOfYear, for: Date())?.start ?? Date()).timeIntervalSince1970)
         func event(_ day: Int64, _ start: Int64, _ end: Int64, _ title: String, _ place: String, _ account: Int64,
-                   people: [(String, String)] = [], video: String = "", tentative: Bool = false) throws {
+                   people: [(String, String)] = [], video: String = "", tentative: Bool = false, kind: CalendarEvent.Kind = .event) throws {
             try store.saveEvent(CalendarEvent(accountId: account, title: title, start: monday + day * 86_400 + start * 60, end: monday + day * 86_400 + end * 60,
                                               location: place, video: video, status: tentative ? "tentative" : "confirmed",
-                                              attendees: people.map { Attendee(name: $0.0, email: $0.1) }))
+                                              attendees: people.map { Attendee(name: $0.0, email: $0.1) }, kind: kind))
+        }
+        /// A whole-day entry, the way Google sends a working location or a birthday.
+        func wholeDay(_ day: Int64, _ title: String, _ account: Int64, kind: CalendarEvent.Kind) throws {
+            let start = Int64(iso.date(byAdding: .day, value: Int(day), to: Date(timeIntervalSince1970: TimeInterval(monday)))!.timeIntervalSince1970)
+            let end = Int64(iso.date(byAdding: .day, value: Int(day) + 1, to: Date(timeIntervalSince1970: TimeInterval(monday)))!.timeIntervalSince1970)
+            try store.saveEvent(CalendarEvent(accountId: account, title: title, start: start, end: end, kind: kind, allDay: true))
         }
         try event(0, 600, 660, "Workshop obsahu, Lípa & syn", "", studio, people: [("Radka Lípová", "radka@lipa-a-syn.example")], video: "meet")
         try event(0, 840, 870, "Hovor s Pekárnou Kvasnice", "Telefon", studio)
@@ -199,6 +205,13 @@ enum Demo {
         try event(3, 1020, 1080, "Výbor spolku", "Klubovna", club, people: [("Petr Novotný", "petr.novotny@na-kopci.example")])
         try event(4, 570, 600, "Shrnutí týdne", "", studio, video: "meet")
         try event(4, 720, 810, "Oběd s rodiči", "U Lípy", personal)
+        // One of each kind Google Calendar has besides meetings, and a weekend.
+        try event(2, 750, 870, "Psaní nabídek", "", studio, kind: .focusTime)
+        try event(4, 900, 1080, "Mimo kancelář", "", studio, kind: .outOfOffice)
+        try wholeDay(0, "Z domova", studio, kind: .workingHome)
+        try wholeDay(1, "V kanceláři", studio, kind: .workingOffice)
+        try wholeDay(3, "Narozeniny: Klára Dušková", personal, kind: .birthday)
+        try event(5, 600, 720, "Brigáda na hřišti", "Hřiště Na Kopci", club)
 
         try store.ingest(items.map { i in
             IncomingMessage(accountId: i.account, providerId: "demo-\(i.key)", providerThreadId: "demo-\(i.key)", date: now - i.ago,

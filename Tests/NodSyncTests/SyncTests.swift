@@ -260,7 +260,7 @@ func gmailMessage(id: String, thread: String, labels: [String], from: String = "
     try await sync.pull()
     let from = Int64(Date().timeIntervalSince1970), to = from + 3 * 86_400
     var events = try store.events(from: from, to: to)
-    #expect(events.map(\.title) == ["Kickoff"])                 // all-day and declined are left out
+    #expect(events.map(\.title) == ["Kickoff"])                 // declined is left out; the all-day one lies outside the window
     #expect(events[0].status == "tentative" && events[0].video == "meet" && events[0].attendees.map(\.name) == ["Radka"])
 
     // A new local event with Meet goes to Google; deleting the mirrored one deletes it there.
@@ -274,4 +274,52 @@ func gmailMessage(id: String, thread: String, labels: [String], from: String = "
     #expect(events.map(\.providerId) == ["m@example.com|new1"])
     #expect(events.first?.videoURL == "https://meet.google.com/new" && events.first?.id == local.id)
     #expect(try store.pendingEvents(accountId: account).isEmpty)
+}
+
+@Test func googleEventTypesAreKeptAndShownApartFromMeetings() async throws {
+    let store = try Store()
+    let account = try store.addAccount(Account(kind: "gmail", email: "m@example.com", name: "Gmail", color: "#2F6FED")).id!
+    let soon = Calendar.current.startOfDay(for: Date().addingTimeInterval(86_400)).addingTimeInterval(10 * 3_600)
+    let stamp = GoogleCalendarAPI.stamp
+    let day = GoogleCalendarAPI.day(Int64(soon.timeIntervalSince1970))
+    let next = GoogleCalendarAPI.day(Int64(soon.timeIntervalSince1970) + 86_400)
+    let remote = { @Sendable (focus: String) in """
+    {"items":[
+     {"id":"f","eventType":"focusTime","summary":"\(focus)","start":{"dateTime":"\(stamp(soon))"},"end":{"dateTime":"\(stamp(soon.addingTimeInterval(7_200)))"}},
+     {"id":"o","eventType":"outOfOffice","summary":"Nejsem v práci","start":{"dateTime":"\(stamp(soon.addingTimeInterval(-3 * 3_600)))"},"end":{"dateTime":"\(stamp(soon.addingTimeInterval(-3_600)))"}},
+     {"id":"w","eventType":"workingLocation","workingLocationProperties":{"type":"homeOffice","homeOffice":{}},"start":{"date":"\(day)"},"end":{"date":"\(next)"}},
+     {"id":"b","eventType":"birthday","summary":"Narozeniny: Radka","start":{"date":"\(day)"},"end":{"date":"\(next)"}},
+     {"id":"m","summary":"Kickoff","start":{"dateTime":"\(stamp(soon.addingTimeInterval(3_600)))"},"end":{"dateTime":"\(stamp(soon.addingTimeInterval(5_400)))"}}
+    ]}
+    """ }
+    let focus = Counter()
+    let http = FakeHTTP { r in
+        if r.url!.host() == "oauth2.googleapis.com" { return (200, tokenOK) }
+        return r.url!.path().hasSuffix("/events") ? (200, remote(focus.next() == 1 ? "Soustředění" : "Psaní")) : (404, "{}")
+    }
+    let sync = GoogleCalendarSync(api: GoogleCalendarAPI(session: session(http)), store: store, accountId: account, calendarIds: ["m@example.com"])
+    try await sync.pull()
+    let from = Int64(soon.timeIntervalSince1970) - 12 * 3_600, to = from + 86_400
+    var events = Dictionary(uniqueKeysWithValues: try store.events(from: from, to: to).map { ($0.providerId!, $0) })
+    #expect(events["m@example.com|f"]?.kind == .focusTime)
+    #expect(events["m@example.com|o"]?.kind == .outOfOffice && events["m@example.com|o"]?.allDay == false)
+    let home = try #require(events["m@example.com|w"])
+    #expect(home.kind == .workingHome && home.allDay && home.title == "Z domova")
+    #expect(GoogleCalendarAPI.day(home.start) == day && GoogleCalendarAPI.day(home.end) == next)
+    #expect(events["m@example.com|b"]?.kind == .birthday && events["m@example.com|b"]?.allDay == true)
+    #expect(events["m@example.com|m"]?.kind == .event)
+    #expect(!CalendarEvent.Kind.outOfOffice.takesTime && CalendarEvent.Kind.focusTime.takesTime && CalendarEvent.Kind.workingHome.isWorkingLocation)
+
+    // A local edit not yet sent survives the next pull, kind included; the rest follows Google.
+    var mine = try #require(events["m@example.com|f"])
+    mine.title = "Psaní eseje"
+    try store.saveEvent(mine)
+    try await sync.pull()                                       // Google now says "Psaní"
+    events = Dictionary(uniqueKeysWithValues: try store.events(from: from, to: to).map { ($0.providerId!, $0) })
+    #expect(events["m@example.com|f"]?.title == "Psaní eseje" && events["m@example.com|f"]?.kind == .focusTime)
+    #expect(events.count == 5)
+
+    // Sent back, a whole-day entry keeps its date form.
+    let body = GoogleCalendarAPI.body(home)
+    #expect((body["start"] as? [String: String])?["date"] == day && (body["end"] as? [String: String])?["date"] == next)
 }

@@ -156,10 +156,13 @@ final class AppModel {
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir = support.appending(path: "Kayvni")
+        // -dataDir <folder> runs on a copy of the data, so a snapshot of real mail never writes to the real database.
+        let launch = ProcessInfo.processInfo.arguments
+        let custom = launch.firstIndex(of: "-dataDir").flatMap { $0 + 1 < launch.count ? URL(fileURLWithPath: launch[$0 + 1]) : nil }
+        let dir = custom ?? support.appending(path: "Kayvni")
         // The app was called justnod before; its data folder moves over once.
         let old = support.appending(path: "justnod")
-        if !FileManager.default.fileExists(atPath: dir.path), FileManager.default.fileExists(atPath: old.path) {
+        if custom == nil, !FileManager.default.fileExists(atPath: dir.path), FileManager.default.fileExists(atPath: old.path) {
             try? FileManager.default.moveItem(at: old, to: dir)
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -183,7 +186,8 @@ final class AppModel {
         // The first read takes long; the lists fill as it goes, and Claude waits for the end (see afterSync).
         google.onProgress = { [weak self] in self?.reload() }
         calendar.onChange = { [weak self] accountId in self?.google.pushCalendar(accountId) }
-        if !google.googleAccounts.isEmpty { google.start() }
+        // A snapshot only draws what is stored; syncing from it would spend the account's Gmail quota a second time.
+        if !google.googleAccounts.isEmpty, !args.contains("-snapshot") { google.start() }
         // Presented once the window is on screen; a sheet asked for before that keeps the window from opening.
         pendingOnboarding = (google.googleAccounts.isEmpty && !UserDefaults.standard.bool(forKey: "onboardingDone")
             && !args.contains("-snapshot") && !args.contains("-snapshotSettings")) || args.contains("-onboarding")

@@ -241,6 +241,14 @@ enum Schema {
             CREATE INDEX event_thread ON event(threadId) WHERE threadId IS NOT NULL;
             """)
         }
+        m.registerMigration("v9-event-kind") { db in
+            try db.execute(sql: """
+            -- Google's event type (focus time, out of office, working location, birthday) and whole-day entries,
+            -- which the week shows apart from meetings. Existing rows get theirs on the next calendar sync.
+            ALTER TABLE event ADD COLUMN kind TEXT NOT NULL DEFAULT 'event';
+            ALTER TABLE event ADD COLUMN allDay INTEGER NOT NULL DEFAULT 0;
+            """)
+        }
         return m
     }
 }

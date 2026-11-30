@@ -54,6 +54,19 @@ struct MenuBarCalendarView: View {
         VStack(alignment: .leading, spacing: 0) {
             Text(Date().formatted(Date.FormatStyle(locale: Theme.cs).weekday(.wide).day().month(.wide)).capitalized(with: Theme.cs))
                 .font(.system(size: 13, weight: .semibold)).padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 6)
+            // Where the owner works today, time off and birthdays: a line each, before the meetings.
+            let status = cal.todayStatus
+            if !status.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(status) { e in
+                        Label(e.kind == .outOfOffice
+                              ? "Mimo kancelář" + (e.allDay ? "" : " \(CalendarModel.clock(cal.minutes(e.start)))–\(CalendarModel.clock(cal.minutes(e.end)))")
+                              : e.title,
+                              systemImage: CalendarView.symbol(e.kind) ?? "calendar")
+                    }
+                }
+                .font(.system(size: 12.5)).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.bottom, 6)
+            }
             if let next = rest.first {
                 let extras = cal.extras(next)
                 let warn = extras.need.map { model.waitingSubjects.contains($0.subject) } ?? false
@@ -61,7 +74,11 @@ struct MenuBarCalendarView: View {
                 let place = next.video == "meet" ? "Google Meet" : next.location
                 VStack(alignment: .leading, spacing: 0) {
                     Text("za \(plural(max(1, cal.minutes(next.start) - cal.nowMinutes), "minutu", "minuty", "minut"))").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accent)
-                    Text(next.title).font(.system(size: 15, weight: .semibold)).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
+                    HStack(spacing: 5) {
+                        if let symbol = CalendarView.symbol(next.kind) { Image(systemName: symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary) }
+                        Text(next.title).font(.system(size: 15, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 2)
                     Text("\(CalendarModel.clock(cal.minutes(next.start)))–\(CalendarModel.clock(cal.minutes(next.end)))\(place.isEmpty ? "" : ", " + place)").font(.system(size: 12.5)).foregroundStyle(.secondary)
                     if !notes.isEmpty {
                         Text(warn ? extras.need?.label ?? "" : "Připraveno").font(.system(size: 12.5, weight: .semibold))
@@ -81,6 +98,7 @@ struct MenuBarCalendarView: View {
                 ForEach(rest.dropFirst()) { event in
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
                         Text(CalendarModel.clock(cal.minutes(event.start))).foregroundStyle(.secondary).monospacedDigit().frame(width: 38, alignment: .leading)
+                        if let symbol = CalendarView.symbol(event.kind) { Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(.secondary) }
                         Text(event.title).lineLimit(1)
                     }
                     .padding(.horizontal, 10).padding(.vertical, 5)
