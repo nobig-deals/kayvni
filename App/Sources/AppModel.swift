@@ -140,9 +140,19 @@ final class AppModel {
     var composing: Draft?
     var isTriaging = false
     var pending = 0
-    var triageModel: String = UserDefaults.standard.string(forKey: "triageModel") ?? "claude-opus-5-5" {
-        didSet { UserDefaults.standard.set(triageModel, forKey: "triageModel") }
+    // Each task has the model it needs: sorting every conversation is high-volume and simple, so the small
+    // model; a reply the owner sends needs good writing; notes about people and calendar sentences sit between.
+    var triageModel: String = UserDefaults.standard.string(forKey: "model.triage") ?? "claude-haiku-5-5" {
+        didSet { UserDefaults.standard.set(triageModel, forKey: "model.triage") }
     }
+    var draftModel: String = UserDefaults.standard.string(forKey: "model.draft") ?? "claude-sonnet-5-5" {
+        didSet { UserDefaults.standard.set(draftModel, forKey: "model.draft") }
+    }
+    var assistModel: String = UserDefaults.standard.string(forKey: AppModel.assistModelKey) ?? "claude-sonnet-5-5" {
+        didSet { UserDefaults.standard.set(assistModel, forKey: AppModel.assistModelKey) }
+    }
+    /// Read by the calendar too, for the sentences it asks Claude to turn into events.
+    static let assistModelKey = "model.assist"
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -170,6 +180,8 @@ final class AppModel {
         if let b = value("-box"), b == "all" { box = .all }
         reload(selectFirst: true)
         google.onChange = { [weak self] initial in self?.afterSync(initial: initial) }
+        // The first read takes long; the lists fill as it goes, and Claude waits for the end (see afterSync).
+        google.onProgress = { [weak self] in self?.reload() }
         calendar.onChange = { [weak self] accountId in self?.google.pushCalendar(accountId) }
         if !google.googleAccounts.isEmpty { google.start() }
         // Presented once the window is on screen; a sheet asked for before that keeps the window from opening.
@@ -215,6 +227,16 @@ final class AppModel {
         set { try? newValue.write(to: rulesURL, atomically: true, encoding: .utf8) }
     }
 
+    /// What Claude cost today and this month, for the sidebar. Demo answers are free and not counted.
+    var spentToday = 0.0
+    var spentMonth = 0.0
+
+    func refreshSpend() {
+        let today = Int64(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+        spentToday = (try? store.usage(from: today, to: Usage.far).cost) ?? 0
+        spentMonth = (try? store.usage(from: Usage.monthStart(), to: Usage.far).cost) ?? 0
+    }
+
     func reload(selectFirst: Bool = false) {
         do {
             accounts = try store.accounts()
@@ -227,6 +249,7 @@ final class AppModel {
             for a in accounts { if let id = a.id { badges[id] = try store.stateCounts(accountId: id)[.me] ?? 0 } }
             topics = try store.topics(accountId: accountId).map { Topic(name: $0.name, open: $0.open) }
             pending = try store.pendingTriageCount()
+            refreshSpend()
             drafts = try store.drafts(accountId: accountId)
             waitingSubjects = Set(try store.threads(ThreadFilter(state: .me), limit: 200).map(\.subject))
             rows = isSearching ? try store.search(search, accountId: accountId) : try store.threads(filter, limit: 80)
@@ -543,6 +566,7 @@ final class AppModel {
         guard !isTriaging else { return }
         var settings = TriageSettings()
         settings.model = triageModel
+        settings.draftModel = draftModel
         settings.userRules = rules
         settings.corrections = TriageEngine.correctionLines((try? store.corrections(limit: 40)) ?? [])
         var client: ClaudeClient
@@ -551,6 +575,7 @@ final class AppModel {
         } else if isDemo {
             client = ClaudeClient(apiKey: "demo")
             client.transport = DemoTransport()
+            settings.draftModel = nil   // the scripted answers carry their drafts
             settings.parallel = 1
         } else {
             notice = "Chybí klíč Claude API. Zadej ho v Nastavení."
@@ -628,7 +653,7 @@ final class AppModel {
     func summarize(_ person: ContactProfile) {
         guard summarizing == nil, let key = Keychain.apiKey else { return }
         var summarizer = PersonSummarizer(client: ClaudeClient.metered(key: key, purpose: "person", store: store))
-        summarizer.model = triageModel
+        summarizer.model = assistModel
         let messages = (try? store.personMessages(person.email)) ?? []
         summarizing = person.email
         Task {

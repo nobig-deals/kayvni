@@ -183,11 +183,30 @@ public actor GoogleSession {
     private var refreshing: Task<(token: String, expiresAt: Date), Error>?
     /// Waits between retries; tests make it instant.
     nonisolated let pause: @Sendable (Double) async -> Void
+    /// Gmail lets one user spend 6,000 quota units a minute in a project, and a full message costs 60.
+    /// Calls wait for room under this budget, so a long first read runs steadily instead of hitting the limit.
+    nonisolated let unitsPerMinute: Int
+    private var spent: [(at: Date, units: Int)] = []
 
     public init(config: GoogleClientConfig, refreshToken: String, accessToken: String? = nil, expiresAt: Date = .distantPast,
-                http: HTTPSession = URLSessionHTTP(), pause: @escaping @Sendable (Double) async -> Void = { try? await Task.sleep(for: .seconds($0)) }) {
+                http: HTTPSession = URLSessionHTTP(), unitsPerMinute: Int = 5_400,
+                pause: @escaping @Sendable (Double) async -> Void = { try? await Task.sleep(for: .seconds($0)) }) {
         self.config = config; self.refreshToken = refreshToken; self.access = accessToken; self.expiresAt = expiresAt
-        self.http = http; self.pause = pause
+        self.http = http; self.unitsPerMinute = unitsPerMinute; self.pause = pause
+    }
+
+    /// Waits until the last minute leaves room for a call of this many Gmail quota units, then counts it.
+    func spend(_ units: Int) async {
+        while true {
+            let now = Date()
+            spent.removeAll { now.timeIntervalSince($0.at) >= 60 }
+            let used = spent.reduce(0) { $0 + $1.units }
+            if used + units <= unitsPerMinute || spent.isEmpty || Task.isCancelled {
+                spent.append((now, units))
+                return
+            }
+            try? await Task.sleep(for: .seconds(60 - now.timeIntervalSince(spent[0].at) + 0.05))
+        }
     }
 
     func token(force: Bool = false) async throws -> String {
@@ -221,8 +240,15 @@ public actor GoogleSession {
             if (200..<300).contains(status) { return data }
             let message = Self.message(data)
             if status == 401, !renewed { renewed = true; renewNow = true; continue }
-            let rateLimited = status == 429 || (status == 403 && message.localizedCaseInsensitiveContains("rate limit"))
-            if (rateLimited || status >= 500), attempt < 4 {
+            // Per-minute quotas answer 403 "Quota exceeded …" or "User rate limit exceeded"; they clear within a minute.
+            let rateLimited = status == 429 || (status == 403 && (message.localizedCaseInsensitiveContains("rate limit")
+                                                                  || message.localizedCaseInsensitiveContains("quota exceeded")))
+            if rateLimited, attempt < 6 {
+                attempt += 1
+                await pause(min(60, 5 * pow(2, Double(attempt))))
+                continue
+            }
+            if status >= 500, attempt < 4 {
                 attempt += 1
                 await pause(pow(2, Double(attempt)))
                 continue

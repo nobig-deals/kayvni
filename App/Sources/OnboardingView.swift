@@ -431,7 +431,6 @@ private struct ClaudeStep: View {
     @State private var works = false
 
     var body: some View {
-        @Bindable var model = model
         StepPage(title: "Claude",
                  text: "Claude čte novou poštu, navrhuje další kroky a čte věty pro kalendář. Potřebuje tvůj klíč Claude API; ukládá se jen do Klíčenky.",
                  next: key.isEmpty ? "Přeskočit" : "Pokračovat") {
@@ -451,12 +450,8 @@ private struct ClaudeStep: View {
                     Spacer()
                     Link("Kde klíč vzít", destination: URL(string: "https://console.anthropic.com/settings/keys")!).font(.system(size: 12.5))
                 }
-                Picker("Model", selection: $model.triageModel) {
-                    Text("Claude Opus 5.5, nejpřesnější").tag("claude-opus-5-5")
-                    Text("Claude Sonnet 5.5").tag("claude-sonnet-5-5")
-                    Text("Claude Haiku 5.5, nejlevnější").tag("claude-haiku-5-5")
-                }
-                .frame(maxWidth: 360)
+                Text("Poštu třídí Claude Haiku, který je levný a na třídění stačí. Odpovědi a připomínky píše Claude Sonnet, jen když jsou potřeba. Změníš to v Nastavení → Claude.")
+                    .foregroundStyle(Theme.sec).fixedSize(horizontal: false, vertical: true)
                 Text("Bez klíče se pošta stáhne, ale nebude roztříděná. Kolik Claude stojí, uvidíš v Nastavení, v záložce Spotřeba.")
                     .font(.system(size: 12)).foregroundStyle(Theme.ter).fixedSize(horizontal: false, vertical: true)
             }
@@ -469,35 +464,14 @@ private struct DoneStep: View {
     @State private var removeDemo = true
 
     var body: some View {
-        let google = model.google
-        StepPage(title: "Hotovo", text: "Pošta se stahuje na pozadí. Okno můžeš otevřít hned, nové zprávy přibývají průběžně.",
+        StepPage(title: "Hotovo",
+                 text: "Kayvni teď stahuje kalendář a poštu. Okno můžeš otevřít hned: pošta přibývá od nejnovější a stav uvidíš i dole v levém panelu.",
                  next: "Otevřít Kayvni", onNext: { model.finishOnboarding(removeDemo: removeDemo && model.hasDemo) }) {
             VStack(alignment: .leading, spacing: 14) {
-                ForEach(google.googleAccounts) { account in
-                    let id = account.id ?? 0
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(account.email).font(.system(size: 13, weight: .semibold))
-                        if let p = google.progress[id], p.total > 0 {
-                            ProgressView(value: Double(p.done), total: Double(p.total))
-                            Text("Stahuju poštu: \(p.done) z \(p.total) zpráv").font(.system(size: 12)).foregroundStyle(Theme.sec)
-                        } else if let error = google.errors[id] {
-                            Text(error).font(.system(size: 12)).foregroundStyle(Color(hex: 0xD92D20)).fixedSize(horizontal: false, vertical: true)
-                        } else if google.lastSync[id] != nil {
-                            Label("Pošta i kalendář jsou načtené", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.okText)
-                        } else {
-                            HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Připravuju stahování…").foregroundStyle(Theme.sec) }
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.black.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
-                }
+                ForEach(model.google.googleAccounts) { AccountSyncCard(account: $0) }
+                ClaudeSyncLine()
                 if model.hasDemo {
                     Toggle("Smazat ukázkovou poštu a kalendář", isOn: $removeDemo).toggleStyle(.checkbox)
-                }
-                if Keychain.apiKey != nil {
-                    Text("Nová pošta z posledních 14 dní půjde Claudovi. Když jí bude víc než 30 konverzací, spustíš třídění sám tlačítkem Roztřídit, ať víš, kolik to stojí.")
-                        .font(.system(size: 12)).foregroundStyle(Theme.ter).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }

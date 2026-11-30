@@ -17,3 +17,6 @@ App/build/
 *.p12
 client_secret*.json
 .env*
+
+# Agent worktrees
+.claude/worktrees/

@@ -170,6 +170,31 @@ public struct Proposal: Codable, Sendable, Hashable {
         self.kind = kind; self.label = label; self.short = short; self.summary = summary; self.draft = draft; self.why = why; self.after = after
         self.events = events
     }
+
+    enum CodingKeys: String, CodingKey { case kind, label, short, summary, draft, why, after, events }
+
+    /// Cleans the texts on the way in, so results saved before the cleanup was added show right too.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        label = ModelText.clean(try c.decode(String.self, forKey: .label))
+        short = try c.decodeIfPresent(String.self, forKey: .short).map(ModelText.clean)
+        summary = ModelText.clean(try c.decode(String.self, forKey: .summary))
+        draft = try c.decodeIfPresent(String.self, forKey: .draft).map(ModelText.clean)
+        why = try c.decodeIfPresent(String.self, forKey: .why).map(ModelText.clean)
+        after = try c.decodeIfPresent(ThreadState.self, forKey: .after)
+        events = try c.decodeIfPresent([ProposedEvent].self, forKey: .events)
+    }
+}
+
+/// Text fields written by a model. Once in a while a string field carries on with the rest of the JSON
+/// object, like `…nežádá."\n,"topic":"Bristell"}`; everything from that point is cut.
+public enum ModelText {
+    public static func clean(_ text: String) -> String {
+        guard let leak = text.range(of: #""\s*[,}]\s*"[A-Za-z_]+"\s*:"#, options: .regularExpression)
+                ?? text.range(of: #""\s*\}\s*$"#, options: .regularExpression) else { return text }
+        return String(text[..<leak.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 /// One event Claude read out of a conversation. Dates are local; nothing is written until the user confirms.

@@ -29,6 +29,11 @@ extension Store {
         try threadId(accountId: accountId, providerThreadId: providerThreadId)
     }
 
+    /// Provider ids of the account's stored messages, so an interrupted first read picks up where it stopped.
+    public func providerIds(accountId: Int64) throws -> Set<String> {
+        try db.read { Set(try String.fetchAll($0, sql: "SELECT providerId FROM message WHERE accountId = ?", arguments: [accountId])) }
+    }
+
     /// Message-ID headers of the thread, oldest first: the last one is answered, all of them go to References.
     public func messageIds(inThread threadId: Int64) throws -> [String] {
         try db.read { try String.fetchAll($0, sql: "SELECT messageIdHeader FROM message WHERE threadId = ? AND messageIdHeader IS NOT NULL ORDER BY date", arguments: [threadId]) }

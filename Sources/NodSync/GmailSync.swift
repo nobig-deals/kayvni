@@ -12,6 +12,7 @@ public struct GmailSync: Sendable {
     public struct Progress: Sendable, Equatable {
         public var done: Int
         public var total: Int
+        public init(done: Int, total: Int) { self.done = done; self.total = total }
     }
 
     public let api: GmailAPI
@@ -49,10 +50,14 @@ public struct GmailSync: Sendable {
             ids += page.ids
             token = page.next
         } while token != nil
-        progress(Progress(done: 0, total: ids.count))
-        var inserted = 0, done = 0
-        for chunk in ids.chunked(100) {
-            inserted += try apply(try await fetch(Array(chunk)))
+        // Gmail lists newest first, so the inbox fills from the top. Messages kept by an earlier, interrupted
+        // read are skipped: Gmail allows about 90 full messages a minute, and starting over would waste them.
+        let known = try store.providerIds(accountId: accountId)
+        let missing = ids.filter { !known.contains($0) }
+        var inserted = 0, done = ids.count - missing.count
+        progress(Progress(done: done, total: ids.count))
+        for chunk in missing.chunked(30) {
+            inserted += try await fetchAndApply(Array(chunk))
             done += chunk.count
             progress(Progress(done: done, total: ids.count))
         }
@@ -75,7 +80,7 @@ public struct GmailSync: Sendable {
             token = page.nextPageToken
         } while token != nil
         var inserted = 0
-        for chunk in ids.chunked(100) { inserted += try apply(try await fetch(Array(chunk))) }
+        for chunk in ids.chunked(100) { inserted += try await fetchAndApply(Array(chunk)) }
         try save(State(historyId: latest))
         return inserted
     }
@@ -98,19 +103,34 @@ public struct GmailSync: Sendable {
         return result.inserted
     }
 
-    func fetch(_ ids: [String]) async throws -> [GmailMessage] {
-        try await withThrowingTaskGroup(of: GmailMessage?.self) { group in
+    /// Fetches and stores the messages. What arrived is stored even when one of them fails, so the next round
+    /// doesn't fetch it again; the failure is thrown afterwards.
+    func fetchAndApply(_ ids: [String]) async throws -> Int {
+        let (messages, failure) = await fetch(ids)
+        let inserted = try apply(messages)
+        if let failure { throw failure }
+        return inserted
+    }
+
+    func fetch(_ ids: [String]) async -> (messages: [GmailMessage], failure: Error?) {
+        await withTaskGroup(of: Result<GmailMessage?, Error>.self) { group in
             var pending = ids.makeIterator()
-            for _ in 0..<parallel {
-                guard let id = pending.next() else { break }
-                group.addTask { try await api.message(id) }
+            var failure: Error?
+            func next() {
+                // After a failure the remaining ids wait for the next round.
+                guard failure == nil, let id = pending.next() else { return }
+                group.addTask { do { return .success(try await api.message(id)) } catch { return .failure(error) } }
             }
+            for _ in 0..<parallel { next() }
             var out: [GmailMessage] = []
-            while let message = try await group.next() {
-                if let message { out.append(message) }
-                if let id = pending.next() { group.addTask { try await api.message(id) } }
+            while let result = await group.next() {
+                switch result {
+                case .success(let message): if let message { out.append(message) }
+                case .failure(let error): failure = failure ?? error
+                }
+                next()
             }
-            return out
+            return (out, failure)
         }
     }
 

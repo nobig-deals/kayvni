@@ -16,19 +16,25 @@ public struct GmailAPI: Sendable {
 
     public struct Profile: Decodable, Sendable { public var emailAddress: String; public var historyId: String }
 
-    public func profile() async throws -> Profile { try await session.json(Profile.self, url("profile")) }
+    // Each call first waits for its Gmail quota units (developers.google.com/workspace/gmail/api/reference/quota).
+    public func profile() async throws -> Profile {
+        await session.spend(1)
+        return try await session.json(Profile.self, url("profile"))
+    }
 
     /// One page of message ids matching a Gmail search, newest first. Spam and trash are left out.
     public func messageIds(query: String, pageToken: String?) async throws -> (ids: [String], next: String?) {
         struct Page: Decodable { struct Ref: Decodable { var id: String }; var messages: [Ref]?; var nextPageToken: String? }
         var q = [("q", query), ("maxResults", "500")]
         if let pageToken { q.append(("pageToken", pageToken)) }
+        await session.spend(5)
         let page = try await session.json(Page.self, url("messages", q))
         return ((page.messages ?? []).map(\.id), page.nextPageToken)
     }
 
     /// The full message, or nil when it no longer exists.
     public func message(_ id: String) async throws -> GmailMessage? {
+        await session.spend(60)
         do { return try await session.json(GmailMessage.self, url("messages/\(id)", [("format", "full")])) }
         catch GoogleError.http(let status, _) where status == 404 { return nil }
     }
@@ -49,17 +55,25 @@ public struct GmailAPI: Sendable {
     public func history(since historyId: String, pageToken: String?) async throws -> HistoryPage {
         var q = [("startHistoryId", historyId), ("maxResults", "500")]
         if let pageToken { q.append(("pageToken", pageToken)) }
+        await session.spend(2)
         do { return try await session.json(HistoryPage.self, url("history", q)) }
         catch GoogleError.http(let status, _) where status == 404 { throw GoogleError.historyExpired }
     }
 
     public func modifyThread(_ id: String, add: [String] = [], remove: [String] = []) async throws {
         let body = try JSONSerialization.data(withJSONObject: ["addLabelIds": add, "removeLabelIds": remove])
+        await session.spend(10)
         _ = try await session.data("POST", url("threads/\(id)/modify"), body: body)
     }
 
-    public func trashThread(_ id: String) async throws { _ = try await session.data("POST", url("threads/\(id)/trash")) }
-    public func untrashThread(_ id: String) async throws { _ = try await session.data("POST", url("threads/\(id)/untrash")) }
+    public func trashThread(_ id: String) async throws {
+        await session.spend(20)
+        _ = try await session.data("POST", url("threads/\(id)/trash"))
+    }
+    public func untrashThread(_ id: String) async throws {
+        await session.spend(10)
+        _ = try await session.data("POST", url("threads/\(id)/untrash"))
+    }
 
     /// Sends a message built by `MailComposer`; returns Gmail's id of the sent message.
     @discardableResult
@@ -67,6 +81,7 @@ public struct GmailAPI: Sendable {
         struct Sent: Decodable { var id: String }
         var object: [String: Any] = ["raw": raw]
         if let threadId { object["threadId"] = threadId }
+        await session.spend(100)
         return try await session.json(Sent.self, url("messages/send"), method: "POST", body: try JSONSerialization.data(withJSONObject: object)).id
     }
 
@@ -81,6 +96,7 @@ public struct GmailAPI: Sendable {
     /// Addresses the account sends as, with their Gmail signatures (HTML).
     public func sendAs() async throws -> [SendAs] {
         struct List: Decodable { var sendAs: [SendAs]? }
+        await session.spend(1)
         return try await session.json(List.self, url("settings/sendAs")).sendAs ?? []
     }
 }

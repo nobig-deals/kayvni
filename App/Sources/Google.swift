@@ -1,4 +1,5 @@
 import AppKit
+import os
 import NodCore
 import NodSync
 import SwiftUI
@@ -10,6 +11,10 @@ final class GoogleService {
     private let store: Store
     /// Called after a sync brought something new, so the windows reload.
     var onChange: (@MainActor (_ initial: Bool) -> Void)?
+    /// Called as a long first read stores each batch, so the lists fill while it runs.
+    var onProgress: (@MainActor () -> Void)?
+    /// When each account's calendars last came in.
+    var calendarSync: [Int64: Date] = [:]
 
     private(set) var config: GoogleClientConfig?
     var signingIn = false
@@ -184,20 +189,36 @@ final class GoogleService {
         syncing.insert(id)
         defer { syncing.remove(id) }
         let initial = (try? store.account(id))?.syncState == nil
+        // Calendars first: they are quick, and a long or failing first mail read must not keep the week empty.
+        var calendarError: Error?
+        if calendars {
+            do { try await syncCalendars(account); calendarSync[id] = Date(); onChange?(false) }
+            catch { calendarError = error; Self.log.error("calendar sync failed: \(String(describing: error), privacy: .public)") }
+        }
         do {
             var mail = GmailSync(api: GmailAPI(session: session), store: store, accountId: id, ownAddress: account.email)
             mail.parallel = 8
-            let new = try await mail.run { p in Task { @MainActor [weak self] in self?.progress[id] = p } }
+            let started = Date()
+            let new = try await mail.run { p in
+                Self.log.info("mail \(p.done, privacy: .public)/\(p.total, privacy: .public) after \(Int(-started.timeIntervalSinceNow), privacy: .public) s")
+                Task { @MainActor [weak self] in
+                    self?.progress[id] = p
+                    if p.done > 0 { self?.onProgress?() }
+                }
+            }
             progress[id] = nil
-            if calendars { try await syncCalendars(account) }
             lastSync[id] = Date()
-            errors[id] = nil
-            apisOff[id] = nil
-            if new > 0 || initial || calendars { onChange?(initial) }
+            if let calendarError { note(calendarError, for: account) } else { errors[id] = nil; apisOff[id] = nil }
+            if new > 0 || initial { onChange?(initial) }
         } catch {
+            // A stale bar would hide the error, and the next round starts over anyway.
+            progress[id] = nil
+            Self.log.error("mail sync failed: \(String(describing: error), privacy: .public)")
             note(error, for: account)
         }
     }
+
+    nonisolated private static let log = Logger(subsystem: "deals.nobig.kayvni", category: "sync")
 
     func syncCalendars(_ account: Account) async throws {
         guard let id = account.id, let session = session(for: account) else { return }

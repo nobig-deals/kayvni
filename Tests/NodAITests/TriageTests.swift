@@ -37,7 +37,8 @@ let goodTriage = """
              "draft":"Ahoj Radko, díky.","why":"Slíbil jsi ho do pátku.","after":"done"}}
 """
 
-func setUp(_ script: [(Int, String, [String: String])], rules: String = "") throws -> (TriageEngine, FakeTransport, Store, Int64) {
+func setUp(_ script: [(Int, String, [String: String])], rules: String = "", model: String = "claude-opus-5-5",
+           draftModel: String? = nil) throws -> (TriageEngine, FakeTransport, Store, Int64) {
     let store = try Store()
     let account = try store.addAccount(Account(kind: "gmail", email: "michal@example.com", name: "Michal", color: "#2F6FED"))
     try store.ingest([
@@ -51,6 +52,8 @@ func setUp(_ script: [(Int, String, [String: String])], rules: String = "") thro
     client.sleep = { _ in }
     var settings = TriageSettings()
     settings.userRules = rules
+    settings.model = model
+    settings.draftModel = draftModel
     return (TriageEngine(store: store, client: client, settings: settings), transport, store, try store.threads()[0].id)
 }
 
@@ -93,6 +96,38 @@ func setUp(_ script: [(Int, String, [String: String])], rules: String = "") thro
     #expect(saved.proposalValue?.draft == "Ahoj Radko, díky.")
     #expect(saved.inputTokens == 1_020)
     #expect(try store.pendingTriageCount() == 0)
+}
+
+@Test func aSmallModelSortsAndALargerOneWritesTheReply() async throws {
+    let sorted = goodTriage.replacingOccurrences(of: #""draft":"Ahoj Radko, díky.""#, with: #""draft":"""#)
+    let (engine, transport, store, id) = try setUp([answer(sorted), answer("Ahoj Radko,\nharmonogram posílám v příloze [přilož harmonogram].")],
+                                                   model: "claude-haiku-5-5", draftModel: "claude-sonnet-5-5")
+    #expect(try await engine.triage(threadId: id) == .saved)
+    #expect(transport.requests.count == 2)
+    let sort = transport.bodies[0], write = transport.bodies[1]
+    #expect(sort["model"] as? String == "claude-haiku-5-5")
+    #expect(((sort["system"] as! [[String: Any]])[0]["text"] as! String).contains("a writer drafts the reply"))
+    #expect(write["model"] as? String == "claude-sonnet-5-5")
+    #expect((write["output_config"] as? [String: Any])?["format"] == nil)     // plain text, no schema
+    let task = (write["messages"] as! [[String: Any]])[0]["content"] as! String
+    #expect(task.contains("Stihneš poslat harmonogram?") && task.contains(#"<task kind="reply">Poděkovat a přiložit harmonogram.</task>"#))
+    let saved = try #require(try store.triage(forThread: id))
+    #expect(saved.proposalValue?.draft == "Ahoj Radko,\nharmonogram posílám v příloze [přilož harmonogram].")
+    #expect(saved.outputTokens == 160)                                          // both calls
+
+    // An archive step needs no draft, so it takes one call.
+    let archive = goodTriage.replacingOccurrences(of: #""kind":"reply""#, with: #""kind":"archive""#)
+        .replacingOccurrences(of: #""draft":"Ahoj Radko, díky.""#, with: #""draft":"""#)
+    let (second, calls, _, other) = try setUp([answer(archive)], model: "claude-haiku-5-5", draftModel: "claude-sonnet-5-5")
+    #expect(try await second.triage(threadId: other) == .saved)
+    #expect(calls.requests.count == 1)
+}
+
+@Test func jsonThatLeaksIntoATextIsCut() throws {
+    #expect(ModelText.clean("Od tebe nic nežádá.\"\n,\"topic\":\"Bristell\"}") == "Od tebe nic nežádá.")
+    #expect(ModelText.clean("Napsal \"ahoj\", a pak nic.") == "Napsal \"ahoj\", a pak nic.")
+    let stored = #"{"kind":"archive","label":"Archivovat","summary":"Nic","why":"Nic nežádá.\"\n,\"topic\":\"B\"}"}"#
+    #expect(try JSONDecoder().decode(Proposal.self, from: Data(stored.utf8)).why == "Nic nežádá.")
 }
 
 @Test func anUnchangedThreadIsNotSentAgain() async throws {

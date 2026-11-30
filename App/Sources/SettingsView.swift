@@ -311,17 +311,15 @@ private struct ClaudeSettings: View {
             }
 
             Section {
-                Picker("Model", selection: $model.triageModel) {
-                    Text("Claude Opus 5.5").tag("claude-opus-5-5")
-                    Text("Claude Sonnet 5.5").tag("claude-sonnet-5-5")
-                    Text("Claude Haiku 5.5").tag("claude-haiku-5-5")
-                }
+                modelPicker("Třídění pošty", $model.triageModel)
+                modelPicker("Návrhy odpovědí", $model.draftModel)
+                modelPicker("Lidé a kalendář", $model.assistModel)
                 LabeledContent("Odhad ceny", value: cost)
                 LabeledContent("Utraceno tento měsíc", value: Usage.usd(spent))
             } header: {
-                Text("Třídění pošty")
+                Text("Modely")
             } footer: {
-                Text("Claudovi jdou jen konverzace s novou zprávou z posledních 14 dní; starší pošta zůstává v tomhle Macu. Odhad počítá se 100 novými konverzacemi denně.")
+                Text("Třídění čte každou novou konverzaci, proto stačí levný Haiku. Odpověď nebo připomínku píše druhý model, jen když ji krok potřebuje. Claudovi jdou jen konverzace s novou zprávou z posledních 14 dní. Odhad počítá se 100 novými konverzacemi denně, z nich asi třetina potřebuje odpověď.")
             }
 
             Section {
@@ -359,12 +357,21 @@ private struct ClaudeSettings: View {
         }
     }
 
-    private var cost: String {
-        switch model.triageModel {
-        case "claude-sonnet-5-5": "asi 27 USD měsíčně"
-        case "claude-haiku-5-5": "asi 1,40 USD měsíčně"
-        default: "asi 54 USD měsíčně"
+    private func modelPicker(_ title: String, _ selection: Binding<String>) -> some View {
+        Picker(title, selection: selection) {
+            Text("Claude Haiku 5.5, nejlevnější").tag("claude-haiku-5-5")
+            Text("Claude Sonnet 5.5").tag("claude-sonnet-5-5")
+            Text("Claude Opus 5.5, nejschopnější").tag("claude-opus-5-5")
         }
+    }
+
+    /// A month of 100 new conversations a day, measured per model with the sorting prompt;
+    /// a separate draft call costs about as much again for the third of them that need one.
+    private var cost: String {
+        let month: [String: Double] = ["claude-opus-5-5": 54, "claude-sonnet-5-5": 27, "claude-haiku-5-5": 1.4]
+        var usd = month[model.triageModel] ?? 54
+        if model.draftModel != model.triageModel { usd += (month[model.draftModel] ?? 54) / 3 }
+        return "asi \(usd < 10 ? usd.formatted(.number.precision(.fractionLength(1)).locale(Theme.cs)) : String(Int(usd.rounded()))) USD měsíčně"
     }
 
     /// Lists models with the key: costs no tokens and says whether the key is accepted.
@@ -402,6 +409,7 @@ enum Usage {
     static func purpose(_ key: String) -> String {
         switch key {
         case "triage": "Třídění pošty"
+        case "draft": "Psaní odpovědí"
         case "person": "Shrnutí lidí"
         case "event": "Čtení událostí z věty"
         default: key

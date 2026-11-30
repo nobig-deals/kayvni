@@ -335,7 +335,8 @@ final class CalendarModel {
         let sentence = addText
         guard !sentence.trimmingCharacters(in: .whitespaces).isEmpty, !interpreting, let key = Keychain.apiKey else { return }
         let contacts = (try? store.contacts(matching: "", limit: 80)) ?? []
-        let interpreter = EventInterpreter(client: ClaudeClient.metered(key: key, purpose: "event", store: store))
+        var interpreter = EventInterpreter(client: ClaudeClient.metered(key: key, purpose: "event", store: store))
+        interpreter.model = UserDefaults.standard.string(forKey: AppModel.assistModelKey) ?? "claude-sonnet-5-5"
         interpreting = true
         Task {
             defer { interpreting = false }

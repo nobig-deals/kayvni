@@ -188,6 +188,48 @@ func gmailMessage(id: String, thread: String, labels: [String], from: String = "
     #expect(try JSONDecoder().decode(GmailSync.State.self, from: store.account(account)!.syncState!).historyId == "120")
 }
 
+@Test func aQuotaRefusalWaitsAndAnInterruptedFirstReadResumes() async throws {
+    let store = try Store()
+    let account = try store.addAccount(Account(kind: "gmail", email: "m@example.com", name: "Gmail", color: "#2F6FED")).id!
+    let now = Int64(Date().timeIntervalSince1970)
+    let m2 = Counter()
+    let http = FakeHTTP { r in
+        let path = r.url!.path()
+        if r.url!.host() == "oauth2.googleapis.com" { return (200, tokenOK) }
+        if path.hasSuffix("/profile") { return (200, #"{"emailAddress":"m@example.com","historyId":"100"}"#) }
+        if path.hasSuffix("/messages") { return (200, #"{"messages":[{"id":"m1"},{"id":"m2"}]}"#) }
+        if path.hasSuffix("/messages/m1") { return (200, gmailMessage(id: "m1", thread: "t1", labels: ["INBOX"], date: now - 60)) }
+        if path.hasSuffix("/messages/m2") {
+            // Gmail's per-minute quota answers 403; the first read gives up after the retries, the next one gets through.
+            let n = m2.next()
+            return n <= 7 ? (403, #"{"error":{"message":"Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user'"}}"#)
+                          : (200, gmailMessage(id: "m2", thread: "t2", labels: ["INBOX"], date: now - 120))
+        }
+        return (404, "{}")
+    }
+    let sync = GmailSync(api: GmailAPI(session: session(http)), store: store, accountId: account, ownAddress: "m@example.com")
+    await #expect(throws: GoogleError.self) { try await sync.run() }
+    #expect(m2.next() == 8)                                     // the first try and six waits
+    let fetched = { http.requests.filter { $0.url!.path().hasSuffix("/messages/m1") }.count }
+    let before = fetched()
+    #expect(try await sync.run() == 1)                          // m2; m1 was stored though the first read failed
+    #expect(try store.threads().count == 2)
+    #expect(fetched() == before)                                // m1 was kept by the interrupted read and is not fetched again
+}
+
+@Test func gmailCallsWaitForRoomInTheMinutesQuota() async throws {
+    let http = FakeHTTP { r in r.url!.host() == "oauth2.googleapis.com" ? (200, tokenOK) : (200, #"{"emailAddress":"m","historyId":"1"}"#) }
+    let tight = GoogleSession(config: config, refreshToken: "refresh", http: http, unitsPerMinute: 2, pause: { _ in })
+    let api = GmailAPI(session: tight)
+    _ = try await api.profile()
+    _ = try await api.profile()
+    // The third unit in the same minute would wait for the window; check only that it doesn't come back at once.
+    let waited = Task { _ = try await api.profile() }
+    try await Task.sleep(for: .milliseconds(300))
+    #expect(http.requests.filter { $0.url!.path().hasSuffix("/profile") }.count == 2)
+    waited.cancel()
+}
+
 // MARK: Calendar
 
 @Test func googleEventsAreMirroredAndLocalChangesSentBack() async throws {

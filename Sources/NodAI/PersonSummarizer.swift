@@ -17,7 +17,7 @@ public struct PersonSummary: Codable, Sendable, Equatable {
 /// what is going on between them, and what is worth remembering before writing back.
 public struct PersonSummarizer: Sendable {
     public let client: ClaudeClient
-    public var model = "claude-opus-5-5"
+    public var model = "claude-sonnet-5-5"
     public var language = "Czech"
 
     public init(client: ClaudeClient) { self.client = client }

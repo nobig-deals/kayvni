@@ -39,7 +39,7 @@ Early. It works with Gmail and Google Calendar; Microsoft 365 and IMAP are plann
 - **Mail to calendar:** when a message mentions a meeting, Kayvni shows the events it would add as cards, with the date, place, and whether you are free then. Untick what you don't want, then add the rest.
 - **Who is writing:** a panel next to each conversation shows the company and role, whether you use formal or informal address, how fast each side replies, open conversations and upcoming meetings.
 - **Week calendar beside your mail:** type or dictate an event in a sentence ("Friday at 2, meeting with Peter").
-- **Gmail:** the first sync reads the last 60 days, then only changes every minute. Archive, trash, spam and read state go back to Gmail.
+- **Gmail:** the first sync reads the last 60 days, newest first, at the pace Gmail's per-user quota allows (about 90 messages a minute), and picks up where it stopped after a restart. Then it reads only changes every minute. Archive, trash, spam and read state go back to Gmail.
 - **Google Calendar:** the calendars you choose. Events you create go to Google with invitations and a Meet link.
 - **Spend you can see:** Settings shows Claude tokens and cost for today and this month, by purpose and by model.
 - **Menu bar:** small mail and calendar windows in the menu bar.
@@ -61,7 +61,7 @@ Early. It works with Gmail and Google Calendar; Microsoft 365 and IMAP are plann
 
 1. Build and open the app (see [Build from source](#build-from-source)). It starts with demo data.
 2. Connect Google (see [Connect Google](#connect-google)). The onboarding walks you through it in four steps.
-3. Add an Anthropic API key from [console.anthropic.com](https://console.anthropic.com/settings/keys) in the onboarding or in Settings → Claude, and pick a model. Without a key, the demo mail is sorted with prepared answers.
+3. Add an Anthropic API key from [console.anthropic.com](https://console.anthropic.com/settings/keys) in the onboarding or in Settings → Claude. Claude Haiku sorts the mail and Claude Sonnet writes replies only where a step needs one; Settings → Claude picks the model for each task. The sidebar shows what Claude cost today and this month. Without a key, the demo mail is sorted with prepared answers.
 
 When more than 30 conversations are waiting to be sorted, for example after the first sync, Kayvni waits for you to press **Roztřídit** (sort) before it spends tokens on them.
 
