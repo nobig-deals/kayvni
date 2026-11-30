@@ -16,8 +16,19 @@ struct RootView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            RailView().frame(width: 56)
-            SidebarView().frame(width: 204)
+            // The status and the spend run under both the rail and the sidebar, with the room of both.
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    RailView().frame(width: 56)
+                    SidebarView().frame(width: 204)
+                }
+                VStack(spacing: 0) {
+                    SidebarSyncLine()
+                    SpendFooter()
+                }
+                .padding(.horizontal, 12).padding(.bottom, 10)
+            }
+            .frame(width: 260)
             VStack(spacing: 0) {
                 TopBar()
                 Theme.sep.frame(height: 1)
@@ -150,46 +161,8 @@ struct SidebarView: View {
                 CalendarSidebar()
             }
             Spacer()
-            SidebarSyncLine()
-            SpendFooter()
         }
         .padding(.top, 50).padding(.horizontal, 8).padding(.bottom, 10)
-    }
-
-    /// What Claude cost today and this month. A click opens the Spotřeba tab with the breakdown.
-    private struct SpendFooter: View {
-        @Environment(AppModel.self) private var model
-        @Environment(\.openSettings) private var openSettings
-
-        var body: some View {
-            if Keychain.apiKey != nil || model.spentMonth > 0 {
-                Button {
-                    UserDefaults.standard.set("usage", forKey: "settingsTab")
-                    openSettings()
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkle").font(.system(size: 11)).foregroundStyle(Theme.accent)
-                            Text("Claude dnes").foregroundStyle(Theme.sec)
-                            Spacer(minLength: 4)
-                            Text(Usage.usd(model.spentToday)).monospacedDigit()
-                        }
-                        HStack(spacing: 6) {
-                            Color.clear.frame(width: 11, height: 1)
-                            Text("Tento měsíc").foregroundStyle(Theme.sec)
-                            Spacer(minLength: 4)
-                            Text(Usage.usd(model.spentMonth)).monospacedDigit()
-                        }
-                    }
-                    .font(.system(size: 11.5))
-                    .padding(.horizontal, 8).padding(.vertical, 8)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Kolik stálo volání Clauda. Klikni pro rozpis podle úloh a modelů.")
-                .overlay(alignment: .top) { Rectangle().fill(Theme.sep).frame(height: 1) }
-            }
-        }
     }
 
     /// "Příchozí": new mail on its way through Claude, with a spinner while Claude reads.
@@ -306,5 +279,41 @@ struct TopBar: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// What Claude cost today and this month. A click opens the Spotřeba tab with the breakdown.
+private struct SpendFooter: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        if Keychain.apiKey != nil || model.spentMonth > 0 {
+            Button {
+                UserDefaults.standard.set("usage", forKey: "settingsTab")
+                openSettings()
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkle").font(.system(size: 11)).foregroundStyle(Theme.accent)
+                        Text("Claude dnes").foregroundStyle(Theme.sec)
+                        Spacer(minLength: 4)
+                        Text(Usage.usd(model.spentToday)).monospacedDigit()
+                    }
+                    HStack(spacing: 6) {
+                        Color.clear.frame(width: 11, height: 1)
+                        Text("Tento měsíc").foregroundStyle(Theme.sec)
+                        Spacer(minLength: 4)
+                        Text(Usage.usd(model.spentMonth)).monospacedDigit()
+                    }
+                }
+                .font(.system(size: 11.5))
+                .padding(.horizontal, 8).padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Kolik stálo volání Clauda. Klikni pro rozpis podle úloh a modelů.")
+            .overlay(alignment: .top) { Rectangle().fill(Theme.sep).frame(height: 1) }
+        }
     }
 }
