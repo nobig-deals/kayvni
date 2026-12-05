@@ -6,11 +6,7 @@ struct MailView: View {
     @Environment(AppModel.self) private var model
     @FocusState private var listFocused: Bool
 
-    /// Width of the contact panel; the user drags its left edge, the value is remembered.
-    @AppStorage("contactWidth") private var contactWidth = 340.0
-
     var body: some View {
-        GeometryReader { geo in
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 if model.box == .drafts, !model.isSearching { draftList }
@@ -27,14 +23,7 @@ struct MailView: View {
             } else {
                 DetailPane()
                     .task(id: model.selection) { await model.loadContact() }
-                if model.showContact, let person = model.contact {
-                    // The conversation keeps at least 380 points; the panel gives way first.
-                    let width = min(contactWidth, max(240, geo.size.width - 351 - 380))
-                    ResizeHandle(width: $contactWidth, shown: width, range: 280...520)
-                    ContactPanel(person: person).frame(width: width)
-                }
             }
-        }
         }
     }
 
@@ -278,7 +267,13 @@ struct DetailPane: View {
                     Text("\(detail.row.participants), „\(detail.row.subject)“\(accountName(detail.row.accountId))")
                         .font(.system(size: 12.5)).foregroundStyle(Theme.sec)
                     if let t = detail.triage, !detail.row.isInQueue {
-                        Text(sortedBy(t)).font(.system(size: 11.5)).foregroundStyle(Theme.ter).padding(.top, 3)
+                        // Who sorted it, and next to it the way to say the sorting is wrong.
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(sortedBy(t)).foregroundStyle(Theme.ter)
+                            Button("Zařazeno špatně?") { model.feedbackFor = detail.row.id }.buttonStyle(.plain).foregroundStyle(Theme.accentText)
+                                .help("Řekni Claudovi, kam konverzace patří")
+                        }
+                        .font(.system(size: 11.5)).padding(.top, 3)
                     }
 
                     if let points = detail.triage?.pointList, !points.isEmpty {
@@ -638,6 +633,26 @@ struct TriagePanel: View {
 }
 
 /// A one-point separator whose wider invisible edge drags the panel to its right, or to its left with `leftPanel`.
+/// The contact panel beside the mail, from the top of the window to the bottom: the bar above the mail ends where
+/// the conversation ends, so its buttons sit over the conversation they act on.
+struct ContactSide: View {
+    @Environment(AppModel.self) private var model
+    /// Width of the main area, the mail and this panel together.
+    let available: CGFloat
+    /// Width of the contact panel; the user drags its left edge, the value is remembered.
+    @AppStorage("contactWidth") private var contactWidth = 340.0
+
+    var body: some View {
+        let hidden = (model.box == .drafts && !model.isSearching) || model.picked.count > 1
+        if !hidden, model.showContact, let person = model.contact {
+            // The conversation keeps at least 380 points; the panel gives way first.
+            let width = min(contactWidth, max(240, available - 351 - 380))
+            ResizeHandle(width: $contactWidth, shown: width, range: 280...520)
+            ContactPanel(person: person).frame(width: width)
+        }
+    }
+}
+
 struct ResizeHandle: View {
     @Binding var width: Double
     let shown: Double

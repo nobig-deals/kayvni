@@ -35,12 +35,17 @@ struct RootView: View {
             }
             .frame(width: side)
             ResizeHandle(width: $sidebarWidth, shown: side, range: 220...400, leftPanel: true, line: false)
-            VStack(spacing: 0) {
-                TopBar()
-                Theme.sep.frame(height: 1)
-                switch model.view {
-                case .mail: MailView()
-                case .calendar: CalendarView()
+            GeometryReader { geo in
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        TopBar()
+                        Theme.sep.frame(height: 1)
+                        switch model.view {
+                        case .mail: MailView()
+                        case .calendar: CalendarView()
+                        }
+                    }
+                    if model.view == .mail { ContactSide(available: geo.size.width) }
                 }
             }
             .background(Color.white)
@@ -302,7 +307,8 @@ struct TopBar: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        // The bar drops what does not fit: first the status line, then the words on Nová zpráva, then on the view switch.
+        // The bar drops what does not fit: first the status line, then the words on Nová zpráva, then on the view
+        // switch, and last the less used buttons for the conversation.
         GeometryReader { geo in bar(width: geo.size.width) }
             .frame(height: 52)
             .background(Color.white.contentShape(Rectangle()).gesture(WindowDragGesture()))
@@ -322,17 +328,8 @@ struct TopBar: View {
             if model.view == .mail {
                 // Writing and searching sit on the left, above the list they belong to; the buttons on the right act
                 // on the open conversation.
-                Button { model.newMessage() } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "square.and.pencil").font(.system(size: 13, weight: .semibold)).offset(y: -1)
-                        if width >= 840 { Text("Nová zpráva").font(.system(size: 13, weight: .semibold)).fixedSize() }
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, width >= 840 ? 13 : 0).frame(minWidth: 32).frame(height: 32)
-                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: 8))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).help(model.titled(.newMessage)).disabled(model.accounts.isEmpty)
+                BarPrimaryButton(title: "Nová zpráva", symbol: "square.and.pencil", words: width >= 840) { model.newMessage() }
+                    .help(model.titled(.newMessage)).disabled(model.accounts.isEmpty)
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.ter)
                     TextField("Hledat v poště", text: $model.search).textFieldStyle(.plain).focused($searchFocused)
@@ -344,7 +341,7 @@ struct TopBar: View {
                 }
                 .padding(.horizontal, 10).frame(minWidth: 120, idealWidth: 260, maxWidth: 260).frame(height: 32)
                 .background(Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
-                if width >= 960 {
+                if width >= 960, !status.isEmpty {
                     Text(status).font(.system(size: 12.5)).foregroundStyle(Theme.sec).lineLimit(1).layoutPriority(-1)
                 }
                 Spacer(minLength: 0)
@@ -352,26 +349,25 @@ struct TopBar: View {
                     Button("Roztřídit \(model.queue["pending"] ?? 0)") { model.runTriage() }
                         .buttonStyle(PillButtonStyle(prominent: false, small: true))
                 }
-                ThreadActions()
+                ThreadActions(compact: width < 640)
             } else {
-                CalendarBar()
+                CalendarBar(width: width)
             }
         }
         .padding(.horizontal, 14)
         .frame(height: 52)
     }
 
+    /// What is going on right now: a download, the triage, a notice or an error. Empty when nothing is.
     private var status: String {
         if let p = model.google.progress.values.first, p.total > 0 { return "Stahuju poštu z Gmailu: \(p.done) z \(p.total)." }
         if !model.notice.isEmpty { return model.notice }
         if let error = model.google.errors.values.first { return error }
-        if model.accounts.isEmpty { return "" }
         if model.isTriaging {
             let left = (model.queue["pending"] ?? 0) + (model.queue["running"] ?? 0)
             return "Claude třídí, zbývá \(left)."
         }
-        let n = model.waiting
-        return n == 0 ? "Nic na tebe nečeká." : plural(n, "věc čeká", "věci čekají", "věcí čeká") + " na tebe."
+        return ""
     }
 
     private func segment(_ title: String, _ symbol: String, _ view: MainView, words: Bool) -> some View {
@@ -389,6 +385,31 @@ struct TopBar: View {
                     }
                 }
                 .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// The one filled button of the bar: Nová zpráva in the mail, Nová událost in the calendar, both in the same place.
+struct BarPrimaryButton: View {
+    let title: String
+    let symbol: String
+    /// False in a narrow bar: only the symbol stays.
+    let words: Bool
+    let action: () -> Void
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                // The pencil of square.and.pencil sticks out at the top, so the symbol sits a point higher than its box.
+                Image(systemName: symbol).font(.system(size: 13, weight: .semibold)).offset(y: symbol == "square.and.pencil" ? -1 : 0)
+                if words { Text(title).font(.system(size: 13, weight: .semibold)).fixedSize() }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, words ? 13 : 0).frame(minWidth: 32).frame(height: 32)
+            .background(Theme.accent.opacity(enabled ? 1 : 0.4), in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

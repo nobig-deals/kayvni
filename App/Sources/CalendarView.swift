@@ -398,37 +398,24 @@ private struct SuggestionPopover: View {
     }
 }
 
-/// Bar content in calendar mode: week, how many suggestions, the add field with dictation, and plus.
+/// Bar content in calendar mode: Nová událost and the add field with dictation on the left, where the mail bar has
+/// Nová zpráva and the search, then the week and what Claude suggests.
 struct CalendarBar: View {
     @Environment(AppModel.self) private var model
     @FocusState private var focused: Bool
+    /// Width of the whole bar; a narrow one drops the words on the button and the line about suggestions.
+    let width: CGFloat
 
     var body: some View {
         @Bindable var cal = model.calendar
         let dictation = model.dictation
         let count = cal.suggestions(waiting: model.waitingSubjects).count + cal.pendingInvitations
-        HStack(spacing: 0) {
-            Button { cal.showWeek(-1) } label: { Image(systemName: "chevron.left") }.buttonStyle(IconButtonStyle()).help("Předchozí týden")
-            Button("Dnes") { cal.showWeek(0) }.buttonStyle(PillButtonStyle(prominent: false, small: true)).disabled(cal.isThisWeek)
-            Button { cal.showWeek(1) } label: { Image(systemName: "chevron.right") }.buttonStyle(IconButtonStyle()).help("Další týden")
+        BarPrimaryButton(title: "Nová událost", symbol: "plus", words: width >= 900) {
+            let day = cal.isThisWeek ? min(max(cal.today, 0), cal.dayCount - 1) : 0
+            let start = cal.firstFree(day: day, duration: 60, from: cal.isThisWeek ? cal.nowMinutes : 9 * 60) ?? 12 * 60
+            cal.newDraft(day: day, start: start, end: start + 60, account: model.defaultAccount)
         }
-        Text(cal.weekTitle).font(.system(size: 15, weight: .semibold))
-        if let gone = cal.lastDeleted {
-            HStack(spacing: 6) {
-                Text("Smazáno: \(gone.title)").lineLimit(1)
-                Button("Vrátit") { cal.restoreDeleted() }.buttonStyle(.plain).foregroundStyle(Theme.accent).fontWeight(.semibold)
-            }
-            .font(.system(size: 12.5)).foregroundStyle(Theme.sec)
-        } else {
-            HStack(spacing: 6) {
-                if count > 0 {
-                    RoundedRectangle(cornerRadius: 3).strokeBorder(Theme.accent.opacity(0.65), style: StrokeStyle(lineWidth: 1.5, dash: [3, 2])).frame(width: 15, height: 10)
-                }
-                Text(count > 0 ? plural(count, "návrh", "návrhy", "návrhů") + " od Clauda" : "Žádné návrhy, týden sedí").lineLimit(1)
-            }
-            .font(.system(size: 12.5)).foregroundStyle(Theme.sec)
-        }
-        Spacer(minLength: 8)
+        .help("Nová událost")
         HStack(spacing: 4) {
             TextField(dictation.isListening ? "Poslouchám…" : "Řekni nebo napiš: v pátek ve 2 meeting s Petrem", text: $cal.addText)
                 .textFieldStyle(.plain).focused($focused)
@@ -444,14 +431,30 @@ struct CalendarBar: View {
             }
             .buttonStyle(.plain).help("Nadiktovat událost")
         }
-        .padding(.leading, 11).padding(.trailing, 3).frame(width: 300, height: 30)
-        .background(focused ? Color.white : Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 9))
-        .overlay { if focused { RoundedRectangle(cornerRadius: 9).strokeBorder(Theme.accent, lineWidth: 1) } }
-        Button {
-            let day = cal.isThisWeek ? min(max(cal.today, 0), cal.dayCount - 1) : 0
-            let start = cal.firstFree(day: day, duration: 60, from: cal.isThisWeek ? cal.nowMinutes : 9 * 60) ?? 12 * 60
-            cal.newDraft(day: day, start: start, end: start + 60, account: model.defaultAccount)
-        } label: { Image(systemName: "plus") }.buttonStyle(IconButtonStyle()).help("Nová událost")
+        .padding(.leading, 11).padding(.trailing, 4).frame(minWidth: 150, idealWidth: 320, maxWidth: 320).frame(height: 32)
+        .background(focused ? Color.white : Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
+        .overlay { if focused { RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.accent, lineWidth: 1) } }
+        HStack(spacing: 0) {
+            Button { cal.showWeek(-1) } label: { Image(systemName: "chevron.left") }.buttonStyle(IconButtonStyle()).help("Předchozí týden")
+            Button("Dnes") { cal.showWeek(0) }.buttonStyle(PillButtonStyle(prominent: false, small: true)).disabled(cal.isThisWeek)
+            Button { cal.showWeek(1) } label: { Image(systemName: "chevron.right") }.buttonStyle(IconButtonStyle()).help("Další týden")
+        }
+        Text(cal.weekTitle).font(.system(size: 15, weight: .semibold)).lineLimit(1).fixedSize()
+        if let gone = cal.lastDeleted {
+            HStack(spacing: 6) {
+                Text("Smazáno: \(gone.title)").lineLimit(1)
+                Button("Vrátit") { cal.restoreDeleted() }.buttonStyle(.plain).foregroundStyle(Theme.accent).fontWeight(.semibold)
+            }
+            .font(.system(size: 12.5)).foregroundStyle(Theme.sec)
+        } else if count > 0, width >= 1000 {
+            // Shown only when Claude has something; a week that fits needs no line.
+            HStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 3).strokeBorder(Theme.accent.opacity(0.65), style: StrokeStyle(lineWidth: 1.5, dash: [3, 2])).frame(width: 15, height: 10)
+                Text(plural(count, "návrh", "návrhy", "návrhů") + " od Clauda").lineLimit(1)
+            }
+            .font(.system(size: 12.5)).foregroundStyle(Theme.sec).layoutPriority(-1)
+        }
+        Spacer(minLength: 0)
     }
 
     /// Enter: let Claude read the sentence first when a key is set; the second Enter adds what the card shows.

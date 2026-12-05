@@ -4,6 +4,8 @@ import SwiftUI
 /// Buttons in the bar for the selected conversation, or for all the picked ones. Their keys are set in Settings → Zkratky.
 struct ThreadActions: View {
     @Environment(AppModel.self) private var model
+    /// In a narrow bar: without Odpovědět všem and Přeposlat, which stay in the right-click menu.
+    var compact = false
 
     var body: some View {
         if let row = model.detail?.row, model.box != .drafts {
@@ -13,8 +15,10 @@ struct ThreadActions: View {
             HStack(spacing: 0) {
                 if !many {
                     icon("arrowshape.turn.up.left", model.titled(.reply)) { model.reply(id) }
-                    icon("arrowshape.turn.up.left.2", model.titled(.replyAll)) { model.reply(id, all: true) }
-                    icon("arrowshape.turn.up.right", model.titled(.forward)) { model.forward(id) }
+                    if !compact {
+                        icon("arrowshape.turn.up.left.2", model.titled(.replyAll)) { model.reply(id, all: true) }
+                        icon("arrowshape.turn.up.right", model.titled(.forward)) { model.forward(id) }
+                    }
                     Theme.sep.frame(width: 1, height: 20).padding(.horizontal, 6)
                 }
                 icon("archivebox", model.titled(.archive)) { model.archive(ids) }
@@ -27,7 +31,6 @@ struct ThreadActions: View {
                     if row.category == .spam { model.file(ids, as: .normal, wholeSender: false) } else { model.file(ids, as: .spam) }
                 }
                 if !many {
-                    icon("hand.thumbsdown", "Claude to zařadil špatně") { model.feedbackFor = id }
                     Theme.sep.frame(width: 1, height: 20).padding(.horizontal, 6)
                     Button { model.showContact.toggle() } label: {
                         Image(systemName: model.showContact ? "person.crop.square.fill" : "person.crop.square")
