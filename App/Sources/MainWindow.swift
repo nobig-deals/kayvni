@@ -302,40 +302,63 @@ struct TopBar: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
+        // The bar drops what does not fit: first the status line, then the words on Nová zpráva, then on the view switch.
+        GeometryReader { geo in bar(width: geo.size.width) }
+            .frame(height: 52)
+            .background(Color.white.contentShape(Rectangle()).gesture(WindowDragGesture()))
+    }
+
+    private func bar(width: CGFloat) -> some View {
         @Bindable var model = model
-        HStack(spacing: 10) {
+        let words = width >= 730
+        return HStack(spacing: 10) {
             HStack(spacing: 0) {
-                segment("Pošta", "envelope", .mail).keyboardShortcut("1", modifiers: .command).help("Pošta (⌘1)")
-                segment("Kalendář", "calendar", .calendar).keyboardShortcut("2", modifiers: .command).help("Kalendář (⌘2)")
+                segment("Pošta", "envelope", .mail, words: words).keyboardShortcut("1", modifiers: .command).help("Pošta (⌘1)")
+                segment("Kalendář", "calendar", .calendar, words: words).keyboardShortcut("2", modifiers: .command).help("Kalendář (⌘2)")
             }
             .padding(2)
             .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
 
             if model.view == .mail {
-                Text(model.isSearching ? "Hledání" : model.box.title).font(.system(size: 15, weight: .semibold)).padding(.leading, 8)
-                Text(status).font(.system(size: 12.5)).foregroundStyle(Theme.sec).lineLimit(1)
-                Spacer(minLength: 8)
+                // Writing and searching sit on the left, above the list they belong to; the buttons on the right act
+                // on the open conversation.
+                Button { model.newMessage() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.and.pencil").font(.system(size: 13, weight: .semibold)).offset(y: -1)
+                        if width >= 840 { Text("Nová zpráva").font(.system(size: 13, weight: .semibold)).fixedSize() }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, width >= 840 ? 13 : 0).frame(minWidth: 32).frame(height: 32)
+                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: 8))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help(model.titled(.newMessage)).disabled(model.accounts.isEmpty)
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.ter)
+                    TextField("Hledat v poště", text: $model.search).textFieldStyle(.plain).focused($searchFocused)
+                        .onChange(of: model.focusSearch) { _, asked in if asked { searchFocused = true; model.focusSearch = false } }
+                    if !model.search.isEmpty {
+                        Button { model.search = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)) }
+                            .buttonStyle(.plain).foregroundStyle(Theme.ter).help("Zrušit hledání")
+                    }
+                }
+                .padding(.horizontal, 10).frame(minWidth: 120, idealWidth: 260, maxWidth: 260).frame(height: 32)
+                .background(Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
+                if width >= 960 {
+                    Text(status).font(.system(size: 12.5)).foregroundStyle(Theme.sec).lineLimit(1).layoutPriority(-1)
+                }
+                Spacer(minLength: 0)
                 if (model.queue["pending"] ?? 0) > 0, !model.isTriaging {
                     Button("Roztřídit \(model.queue["pending"] ?? 0)") { model.runTriage() }
                         .buttonStyle(PillButtonStyle(prominent: false, small: true))
                 }
                 ThreadActions()
-                Button { model.newMessage() } label: { Image(systemName: "square.and.pencil") }.buttonStyle(IconButtonStyle()).help(model.titled(.newMessage))
-                    .disabled(model.accounts.isEmpty)
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.ter)
-                    TextField("Hledat", text: $model.search).textFieldStyle(.plain).focused($searchFocused)
-                        .onChange(of: model.focusSearch) { _, asked in if asked { searchFocused = true; model.focusSearch = false } }
-                }
-                .padding(.horizontal, 9).frame(width: 190, height: 28)
-                .background(Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
             } else {
                 CalendarBar()
             }
         }
         .padding(.horizontal, 14)
         .frame(height: 52)
-        .background(Color.white.contentShape(Rectangle()).gesture(WindowDragGesture()))
     }
 
     private var status: String {
@@ -351,12 +374,12 @@ struct TopBar: View {
         return n == 0 ? "Nic na tebe nečeká." : plural(n, "věc čeká", "věci čekají", "věcí čeká") + " na tebe."
     }
 
-    private func segment(_ title: String, _ symbol: String, _ view: MainView) -> some View {
+    private func segment(_ title: String, _ symbol: String, _ view: MainView, words: Bool) -> some View {
         Button { model.view = view } label: {
             HStack(spacing: 6) {
                 Image(systemName: symbol).font(.system(size: 13, weight: .medium))
                     .foregroundStyle(model.view == view ? Theme.accent : Theme.sec)
-                Text(title).font(.system(size: 13, weight: .medium))
+                if words { Text(title).font(.system(size: 13, weight: .medium)).fixedSize() }
             }
                 .foregroundStyle(model.view == view ? Theme.text : Theme.sec)
                 .padding(.horizontal, 13).frame(height: 28)

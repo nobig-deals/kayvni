@@ -42,7 +42,7 @@ Klik na konverzaci (nebo šipky, nebo otevření odjinud) ji označí jako pře�
 
 Přepínač účtů vlevo se ukáže jen s víc než jedním účtem a jde schovat; účet se pak vybírá z hlavičky panelu. Vlastní fotka účtu leží jako čtverec 160 px v `photos/<id>.png` vedle databáze.
 
-Další účet Google se přidává jen čtyřmi kroky přístupu a přihlášením (`AppModel.addingAccount`). Kalendáře se nastaví na hlavní kalendář účtu, podpis se převezme z Gmailu, klíč Claude zůstává; celý úvodní průvodce dostane jen první účet. Levý panel jde roztáhnout za pravý okraj (220–400 bodů, `sidebarWidth`).
+Další účet Google se přidává jen čtyřmi kroky přístupu a přihlášením (`AppModel.addingAccount`). Kalendáře se nastaví na hlavní kalendář účtu, podpis se převezme z Gmailu, klíč Claude zůstává; celý úvodní průvodce dostane jen první účet. Levý panel jde roztáhnout za pravý okraj (220–400 bodů, `sidebarWidth`). Horní lišta pošty má vlevo, nad seznamem, tlačítko Nová zpráva a hledání; vpravo jsou tlačítka pro otevřenou konverzaci. Když je okno úzké, lišta schová nejdřív stavový řádek, pak text na Nové zprávě a nakonec text na přepínači Pošta/Kalendář (`TopBar.bar(width:)`).
 
 Karta návrhu má vedle hlavního kroku i „Archivovat“ (kromě návrhů, které samy archivují): konverzace odejde z Doručené bez odpovědi. Klik do mřížky kalendáře, kterým se zavírají otevřené detaily události, novou událost nezakládá (`CalendarModel.justClosed`); tu založí jen další klik nebo tažení.
 
