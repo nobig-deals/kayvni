@@ -46,6 +46,10 @@ Další účet Google se přidává jen čtyřmi kroky přístupu a přihlášen
 
 Karta návrhu má vedle hlavního kroku i „Archivovat“ (kromě návrhů, které samy archivují): konverzace odejde z Doručené bez odpovědi. Klik do mřížky kalendáře, kterým se zavírají otevřené detaily události, novou událost nezakládá (`CalendarModel.justClosed`); tu založí jen další klik nebo tažení.
 
+Klávesové zkratky (`Shortcuts.swift`) zachytává jeden `NSEvent` monitor hlavního okna dřív než menu a textová pole. Každý příkaz má jednu zkratku, změnit ji jde v Nastavení → Zkratky (uloženo jako `shortcuts` v UserDefaults). Výchozí jsou podle Apple Mail, jen Archivovat je na ⌫. Klávesy bez ⌘ nebo ⌃ fungují, jen když kurzor není v textu. ⌘A/C/V/X/Z v textu dál pracují s textem.
+
+V seznamu jde vybrat víc konverzací: ⌘ přidá nebo ubere jednu, ⇧ vybere rozsah v pořadí seznamu a Esc výběr zruší (`AppModel.picked`). Lišta, zkratky a menu pravého tlačítka pak působí na všechny vybrané a jedno „Vrátit“ vrací všechny. Odpovědět a Přeposlat zůstávají jen pro jednu konverzaci. Menu ukazují ikony díky `.labelStyle(.titleAndIcon)`, bez něj macOS ukáže jen text.
+
 ## Volání Claude API
 
 - `POST /v1/messages`, hlavička `anthropic-version: 2026-10-21`.

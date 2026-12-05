@@ -1,34 +1,39 @@
 import NodCore
 import SwiftUI
 
-/// Buttons in the bar for the selected conversation. Their shortcuts follow Apple Mail.
+/// Buttons in the bar for the selected conversation, or for all the picked ones. Their keys are set in Settings → Zkratky.
 struct ThreadActions: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if let id = model.detail?.row.id, model.box != .drafts {
-            let row = model.detail!.row
+        if let row = model.detail?.row, model.box != .drafts {
+            let id = row.id
+            let ids = model.selectedIds
+            let many = ids.count > 1
             HStack(spacing: 0) {
-                icon("arrowshape.turn.up.left", "Odpovědět (⌘R)") { model.reply(id) }.keyboardShortcut("r", modifiers: .command)
-                icon("arrowshape.turn.up.left.2", "Odpovědět všem (⇧⌘R)") { model.reply(id, all: true) }.keyboardShortcut("r", modifiers: [.command, .shift])
-                icon("arrowshape.turn.up.right", "Přeposlat (⇧⌘F)") { model.forward(id) }.keyboardShortcut("f", modifiers: [.command, .shift])
-                Theme.sep.frame(width: 1, height: 20).padding(.horizontal, 6)
-                icon("archivebox", "Archivovat (⌃⌘A)") { model.archive(id) }.keyboardShortcut("a", modifiers: [.command, .control])
+                if !many {
+                    icon("arrowshape.turn.up.left", model.titled(.reply)) { model.reply(id) }
+                    icon("arrowshape.turn.up.left.2", model.titled(.replyAll)) { model.reply(id, all: true) }
+                    icon("arrowshape.turn.up.right", model.titled(.forward)) { model.forward(id) }
+                    Theme.sep.frame(width: 1, height: 20).padding(.horizontal, 6)
+                }
+                icon("archivebox", model.titled(.archive)) { model.archive(ids) }
                 if row.trashed {
-                    icon("arrow.uturn.backward", "Vrátit z koše") { model.restoreFromTrash(id) }
+                    icon("arrow.uturn.backward", model.titled(.trash, "Vrátit z koše")) { model.restoreFromTrash(ids) }
                 } else {
-                    icon("trash", "Smazat (⌘⌫)") { model.askTrash(id) }.keyboardShortcut(.delete, modifiers: .command)
+                    icon("trash", model.titled(.trash)) { model.askTrash(ids) }
                 }
-                icon("xmark.bin", row.category == .spam ? "Není spam" : "Spam (⇧⌘J)") {
-                    if row.category == .spam { model.file(id, as: .normal, wholeSender: false) } else { model.file(id, as: .spam) }
+                icon("xmark.bin", model.titled(.spam, row.category == .spam ? "Není spam" : "Spam")) {
+                    if row.category == .spam { model.file(ids, as: .normal, wholeSender: false) } else { model.file(ids, as: .spam) }
                 }
-                .keyboardShortcut("j", modifiers: [.command, .shift])
-                icon("hand.thumbsdown", "Claude to zařadil špatně") { model.feedbackFor = id }
-                Theme.sep.frame(width: 1, height: 20).padding(.horizontal, 6)
-                Button { model.showContact.toggle() } label: {
-                    Image(systemName: model.showContact ? "person.crop.square.fill" : "person.crop.square")
+                if !many {
+                    icon("hand.thumbsdown", "Claude to zařadil špatně") { model.feedbackFor = id }
+                    Theme.sep.frame(width: 1, height: 20).padding(.horizontal, 6)
+                    Button { model.showContact.toggle() } label: {
+                        Image(systemName: model.showContact ? "person.crop.square.fill" : "person.crop.square")
+                    }
+                    .buttonStyle(IconButtonStyle()).help(model.showContact ? "Skrýt kontakt" : "Ukázat kontakt")
                 }
-                .buttonStyle(IconButtonStyle()).help(model.showContact ? "Skrýt kontakt" : "Ukázat kontakt")
             }
         }
     }
@@ -44,37 +49,53 @@ struct ThreadMenu: View {
     let row: ThreadRow
 
     var body: some View {
-        Button("Odpovědět", systemImage: "arrowshape.turn.up.left") { model.reply(row.id) }
-        Button("Odpovědět všem", systemImage: "arrowshape.turn.up.left.2") { model.reply(row.id, all: true) }
-        Button("Přeposlat", systemImage: "arrowshape.turn.up.right") { model.forward(row.id) }
-        Divider()
-        if row.unreadCount > 0 {
-            Button("Označit jako přečtené", systemImage: "envelope.open") { model.setRead(row.id, true) }
-        } else {
-            Button("Označit jako nepřečtené", systemImage: "envelope.badge") { model.setRead(row.id, false) }
-        }
-        Button("Archivovat", systemImage: "archivebox") { model.archive(row.id) }
-        if row.trashed {
-            Button("Vrátit z koše", systemImage: "arrow.uturn.backward") { model.restoreFromTrash(row.id) }
-        } else {
-            Button("Smazat…", systemImage: "trash") { model.askTrash(row.id) }
-        }
-        Divider()
-        Menu("Přesunout do", systemImage: "arrow.right.circle") {
-            ForEach(ThreadState.allCases, id: \.self) { s in
-                Button(s.title, systemImage: s.symbol) { model.move(row.id, to: s) }.disabled(row.state == s)
-            }
-        }
-        Menu("Složka", systemImage: "folder") {
-            ForEach(MailCategory.allCases, id: \.self) { c in
-                Button(c.title, systemImage: c.symbol) { model.file(row.id, as: c, wholeSender: false) }.disabled(row.category == c)
+        let ids = model.targets(row.id)
+        let many = ids.count > 1
+        let unread = many ? model.rows.contains { ids.contains($0.id) && $0.unreadCount > 0 } : row.unreadCount > 0
+        Group {
+            if many {
+                Text("Vybráno: \(plural(ids.count, "konverzace", "konverzace", "konverzací"))")
+            } else {
+                Button("Odpovědět", systemImage: "arrowshape.turn.up.left") { model.reply(row.id) }
+                Button("Odpovědět všem", systemImage: "arrowshape.turn.up.left.2") { model.reply(row.id, all: true) }
+                Button("Přeposlat", systemImage: "arrowshape.turn.up.right") { model.forward(row.id) }
             }
             Divider()
-            Button("Všechna pošta od odesílatele do Newsletterů", systemImage: MailCategory.newsletter.symbol) { model.file(row.id, as: .newsletter, wholeSender: true) }
-            Button("Všechna pošta od odesílatele do Spamu", systemImage: MailCategory.spam.symbol) { model.file(row.id, as: .spam, wholeSender: true) }
+            if unread {
+                Button("Označit jako přečtené", systemImage: "envelope.open") { model.setRead(ids, true) }
+            } else {
+                Button("Označit jako nepřečtené", systemImage: "envelope.badge") { model.setRead(ids, false) }
+            }
+            Button("Archivovat", systemImage: "archivebox") { model.archive(ids) }
+            if model.triaged(ids) {
+                Button("Vyřídím sám", systemImage: "checkmark") { model.dismiss(ids) }
+            }
+            if row.trashed {
+                Button("Vrátit z koše", systemImage: "arrow.uturn.backward") { model.restoreFromTrash(ids) }
+            } else {
+                Button("Smazat…", systemImage: "trash") { model.askTrash(ids) }
+            }
+            Divider()
+            Menu("Přesunout do", systemImage: "arrow.right.circle") {
+                ForEach(ThreadState.allCases, id: \.self) { s in
+                    Button(s.title, systemImage: s.symbol) { model.move(ids, to: s) }.disabled(!many && row.state == s)
+                }
+            }
+            Menu("Složka", systemImage: "folder") {
+                ForEach(MailCategory.allCases, id: \.self) { c in
+                    Button(c.title, systemImage: c.symbol) { model.file(ids, as: c, wholeSender: false) }.disabled(!many && row.category == c)
+                }
+                Divider()
+                Button("Všechna pošta od odesílatele do Newsletterů", systemImage: MailCategory.newsletter.symbol) { model.file(ids, as: .newsletter, wholeSender: true) }
+                Button("Všechna pošta od odesílatele do Spamu", systemImage: MailCategory.spam.symbol) { model.file(ids, as: .spam, wholeSender: true) }
+            }
+            if !many {
+                Divider()
+                Button("Claude to zařadil špatně…", systemImage: "exclamationmark.bubble") { model.feedbackFor = row.id }
+            }
         }
-        Divider()
-        Button("Claude to zařadil špatně…", systemImage: "exclamationmark.bubble") { model.feedbackFor = row.id }
+        // Without this macOS menus show only the titles.
+        .labelStyle(.titleAndIcon)
     }
 }
 

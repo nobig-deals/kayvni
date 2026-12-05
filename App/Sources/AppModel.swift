@@ -139,8 +139,8 @@ final class AppModel {
     var queueTotal: Int { queue.values.reduce(0, +) }
     /// Thread whose sorting the owner is correcting in the feedback sheet.
     var feedbackFor: Int64?
-    /// Conversation waiting for the owner to confirm the move to the trash.
-    var confirmTrash: Int64?
+    /// Conversations waiting for the owner to confirm the move to the trash.
+    var confirmTrash: [Int64]?
     /// The person behind the selected conversation, for the contact panel.
     var contact: ContactProfile?
     var summarizing: String?
@@ -149,6 +149,13 @@ final class AppModel {
     }
     var topics: [Topic] = []
     var selection: Int64? { didSet { if oldValue != selection { loadDetail() } } }
+    /// Conversations picked with ⌘ or ⇧ in the list. Two or more: actions from the bar, the menu and the keys go to all of them.
+    var picked: Set<Int64> = []
+    /// Key shortcuts the owner changed in Settings; an empty key means they took the shortcut away.
+    var shortcutOverrides: [String: Shortcut] = Shortcut.saved() { didSet { Shortcut.save(shortcutOverrides) } }
+    @ObservationIgnored var keyMonitor: Any?
+    /// Set by the Hledat shortcut; the search field takes the cursor and clears it.
+    var focusSearch = false
     var detail: Detail?
     var draft = ""
     var search = "" { didSet { if oldValue != search { reload(selectFirst: true) } } }
@@ -277,6 +284,7 @@ final class AppModel {
             drafts = try store.drafts(accountId: accountId)
             waitingSubjects = Set(try store.threads(ThreadFilter(state: .me), limit: 200).map(\.subject))
             rows = isSearching ? try store.search(search, accountId: accountId) : try store.threads(filter, limit: 80)
+            if !picked.isEmpty { picked.formIntersection(rows.map(\.id)); if picked.count < 2 { picked = [] } }
             if selectFirst || selection == nil || !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
             loadDetail()
         } catch { notice = "Chyba databáze: \(error)" }
@@ -302,9 +310,38 @@ final class AppModel {
         show(rows[max(0, min(rows.count - 1, i + delta))].id)
     }
 
+    /// A click in the list. Alone it shows the conversation; with ⌘ it adds it to the picked ones or takes it out,
+    /// with ⇧ it picks everything from the shown one to this one, in the order the list shows them.
+    func click(_ id: Int64, order: [Int64]) {
+        let flags = NSEvent.modifierFlags
+        if flags.contains(.shift), let anchor = selection, let a = order.firstIndex(of: anchor), let b = order.firstIndex(of: id) {
+            let range = Set(order[min(a, b)...max(a, b)])
+            picked = range.count > 1 ? range : []
+        } else if flags.contains(.command) {
+            var set = picked.isEmpty ? Set(selection.map { [$0] } ?? []) : picked
+            if set.contains(id) { set.remove(id) } else { set.insert(id) }
+            if set.count > 1 {
+                picked = set
+            } else {
+                picked = []
+                if let only = set.first, only != selection { show(only) }
+            }
+        } else {
+            show(id)
+        }
+    }
+
+    /// Whether Claude sorted any of these, so "Vyřídím sám" has something to close.
+    func triaged(_ ids: [Int64]) -> Bool { ids.contains { (try? store.triage(forThread: $0)) != nil } }
+
+    /// What the bar and the keys act on: the picked conversations, or the one shown.
+    var selectedIds: [Int64] { picked.count > 1 ? rows.map(\.id).filter(picked.contains) : selection.map { [$0] } ?? [] }
+    func isPicked(_ id: Int64) -> Bool { picked.count > 1 ? picked.contains(id) : selection == id }
+
     /// The owner picked a conversation: show it and mark it read, here and in Gmail.
     /// The automatic pick after a reload or an archive does not count, so nothing turns read unseen.
     func show(_ id: Int64) {
+        picked = []
         selection = id
         if let row = try? store.thread(id), row.unreadCount > 0 { setRead(id, true) }
     }
@@ -407,10 +444,13 @@ final class AppModel {
     }
 
     /// The user will handle it themselves.
-    func dismiss(_ threadId: Int64) {
-        guard let record = try? store.triage(forThread: threadId) else { return }
-        advance(from: threadId) { try store.markActed(threadId: threadId, newState: .done) }
-        undo = Undo(message: "Označeno jako vyřízené", revert: { [store] in try? store.saveTriage(record) }, threadId: threadId)
+    func dismiss(_ threadId: Int64) { dismiss([threadId]) }
+    func dismiss(_ ids: [Int64]) {
+        let records = ids.compactMap { try? store.triage(forThread: $0) }
+        guard !records.isEmpty else { return }
+        advance(from: records.map(\.threadId)) { for r in records { try store.markActed(threadId: r.threadId, newState: .done) } }
+        undo = Undo(message: counted("Označeno jako vyřízené", records.count),
+                    revert: { [store] in for r in records { try? store.saveTriage(r) } }, threadId: records[0].threadId)
     }
 
     func undoLast() {
@@ -428,48 +468,87 @@ final class AppModel {
     typealias Remote = (forward: @Sendable (GmailAPI, String) async throws -> Void, back: @Sendable (GmailAPI, String) async throws -> Void)
 
     private func change(_ threadId: Int64, _ message: String, remote: Remote? = nil, _ body: () throws -> Void) {
-        let snapshot = try? store.snapshot(threadId)
-        let record = try? store.triage(forThread: threadId)
-        advance(from: threadId, body)
-        if let remote { google.onThread(threadId, remote.forward) }
-        undo = Undo(message: message, revert: { [store, google] in
-            if let record { try? store.saveTriage(record) }
-            if let snapshot { try? store.restore(snapshot) }
-            if let remote { google.onThread(threadId, remote.back) }
-        }, threadId: threadId)
+        change([threadId], message, remote: remote) { _ in try body() }
     }
 
-    func archive(_ id: Int64) {
-        change(id, "Archivováno", remote: ({ try await $0.modifyThread($1, remove: ["INBOX"]) }, { try await $0.modifyThread($1, add: ["INBOX"]) })) {
-            try store.archive(id)
+    /// Applies one change to each conversation, mirrors it to Gmail, and offers one "Vrátit" for all of them.
+    private func change(_ ids: [Int64], _ message: String, remote: Remote? = nil, _ body: (Int64) throws -> Void) {
+        guard let first = ids.first else { return }
+        let saved = ids.map { id in (id: id, snapshot: try? store.snapshot(id), record: try? store.triage(forThread: id)) }
+        advance(from: ids) { for id in ids { try body(id) } }
+        if let remote { for id in ids { google.onThread(id, remote.forward) } }
+        undo = Undo(message: counted(message, ids.count), revert: { [store, google] in
+            for item in saved {
+                if let record = item.record { try? store.saveTriage(record) }
+                if let snapshot = item.snapshot { try? store.restore(snapshot) }
+                if let remote { google.onThread(item.id, remote.back) }
+            }
+        }, threadId: first)
+    }
+
+    /// "Archivováno", or "Archivováno: 3 konverzace" when it was more than one.
+    private func counted(_ message: String, _ n: Int) -> String {
+        n > 1 ? "\(message): \(plural(n, "konverzace", "konverzace", "konverzací"))" : message
+    }
+
+    /// What an action on this conversation applies to: all the picked ones when it is among them, else just this one.
+    func targets(_ id: Int64) -> [Int64] {
+        picked.count > 1 && picked.contains(id) ? rows.map(\.id).filter(picked.contains) : [id]
+    }
+
+    func archive(_ id: Int64) { archive([id]) }
+    func archive(_ ids: [Int64]) {
+        change(ids, "Archivováno", remote: ({ try await $0.modifyThread($1, remove: ["INBOX"]) }, { try await $0.modifyThread($1, add: ["INBOX"]) })) {
+            try store.archive($0)
         }
     }
-    func trash(_ id: Int64) {
-        change(id, "Přesunuto do koše", remote: ({ try await $0.trashThread($1) }, { try await $0.untrashThread($1) })) { try store.setTrashed(id, true) }
+    func trash(_ ids: [Int64]) {
+        change(ids, "Přesunuto do koše", remote: ({ try await $0.trashThread($1) }, { try await $0.untrashThread($1) })) { try store.setTrashed($0, true) }
     }
     /// Asks first, unless the owner ticked "Neptat se znovu".
-    func askTrash(_ id: Int64) {
-        if UserDefaults.standard.bool(forKey: "skipTrashConfirm") { trash(id) } else { confirmTrash = id }
+    func askTrash(_ ids: [Int64]) {
+        if UserDefaults.standard.bool(forKey: "skipTrashConfirm") { trash(ids) } else { confirmTrash = ids }
     }
-    func restoreFromTrash(_ id: Int64) {
-        change(id, "Vráceno z koše", remote: ({ try await $0.untrashThread($1) }, { try await $0.trashThread($1) })) { try store.setTrashed(id, false) }
+    func restoreFromTrash(_ id: Int64) { restoreFromTrash([id]) }
+    func restoreFromTrash(_ ids: [Int64]) {
+        change(ids, "Vráceno z koše", remote: ({ try await $0.untrashThread($1) }, { try await $0.trashThread($1) })) { try store.setTrashed($0, false) }
     }
 
-    func setRead(_ id: Int64, _ read: Bool) {
-        try? store.setRead(id, read)
-        google.onThread(id) { api, thread in
-            try await api.modifyThread(thread, add: read ? [] : ["UNREAD"], remove: read ? ["UNREAD"] : [])
+    func setRead(_ id: Int64, _ read: Bool) { setRead([id], read) }
+    func setRead(_ ids: [Int64], _ read: Bool) {
+        for id in ids {
+            try? store.setRead(id, read)
+            google.onThread(id) { api, thread in
+                try await api.modifyThread(thread, add: read ? [] : ["UNREAD"], remove: read ? ["UNREAD"] : [])
+            }
         }
         reload()
     }
 
     /// The owner moved a thread to another state. When Claude chose differently, it learns from it.
-    func move(_ id: Int64, to state: ThreadState) {
-        learn(id, state: state, category: nil)
-        change(id, "Přesunuto: \(state.title)") { try store.setState(id, state) }
+    func move(_ id: Int64, to state: ThreadState) { move([id], to: state) }
+    func move(_ ids: [Int64], to state: ThreadState) {
+        for id in ids { learn(id, state: state, category: nil) }
+        change(ids, "Přesunuto: \(state.title)") { try store.setState($0, state) }
     }
 
     /// The owner filed a thread under a kind of mail. Spam and newsletters apply to the sender's future mail too.
+    func file(_ ids: [Int64], as category: MailCategory, wholeSender: Bool? = nil) {
+        guard ids.count > 1 else { if let id = ids.first { file(id, as: category, wholeSender: wholeSender) }; return }
+        for id in ids { learn(id, state: nil, category: category) }
+        let remember = wholeSender ?? (category == .spam || category == .newsletter)
+        let senders = remember ? Dictionary(ids.compactMap { id in (try? store.lastSender(id)).map { (id, $0.address) } }, uniquingKeysWith: { a, _ in a }) : [:]
+        let fromSpam = Set(ids.filter { (try? store.thread($0))?.category == .spam })
+        change(ids, "Přesunuto: \(category.title)") { id in
+            try store.setCategory(id, category, byUser: true)
+            if let address = senders[id] { try store.setSenderRule(address, category) }
+        }
+        for id in ids {
+            if category == .spam { google.onThread(id) { try await $0.modifyThread($1, add: ["SPAM"], remove: ["INBOX"]) } }
+            else if fromSpam.contains(id) { google.onThread(id) { try await $0.modifyThread($1, add: ["INBOX"], remove: ["SPAM"]) } }
+        }
+    }
+
     func file(_ id: Int64, as category: MailCategory, wholeSender: Bool? = nil) {
         learn(id, state: nil, category: category)
         let sender = try? store.lastSender(id)
@@ -510,12 +589,16 @@ final class AppModel {
                                             userCategory: categoryChanged || force ? category?.rawValue : nil, note: note))
     }
 
-    private func advance(from threadId: Int64, _ change: () throws -> Void) {
-        let index = rows.firstIndex { $0.id == threadId }
+    private func advance(from threadId: Int64, _ change: () throws -> Void) { advance(from: [threadId], change) }
+
+    /// Makes the change and, when the shown conversation left the list, shows the one that took its place.
+    private func advance(from ids: [Int64], _ change: () throws -> Void) {
+        let index = rows.firstIndex { ids.contains($0.id) }
         do { try change() } catch { notice = "Chyba: \(error)"; return }
-        let wasSelected = selection == threadId
+        let wasSelected = selection.map(ids.contains) ?? false
+        picked = []
         reload()
-        if wasSelected, !rows.contains(where: { $0.id == threadId }), let index, !rows.isEmpty {
+        if wasSelected, let shown = selection, !rows.contains(where: { $0.id == shown }), let index, !rows.isEmpty {
             selection = rows[min(index, rows.count - 1)].id
         }
     }

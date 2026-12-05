@@ -23,6 +23,8 @@ struct SettingsView: View {
                 .tabItem { Label("Claude", systemImage: "sparkles") }.tag("claude")
             UsageSettings().frame(height: 620)
                 .tabItem { Label("Spotřeba", systemImage: "chart.bar") }.tag("usage")
+            ShortcutSettings().frame(height: 560)
+                .tabItem { Label("Zkratky", systemImage: "keyboard") }.tag("shortcuts")
             RuleSettings().frame(height: 470)
                 .tabItem { Label("Pravidla", systemImage: "line.3.horizontal.decrease.circle") }.tag("rules")
             AdvancedSettings().frame(height: 320)

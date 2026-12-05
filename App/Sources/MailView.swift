@@ -22,6 +22,8 @@ struct MailView: View {
             if model.box == .drafts, !model.isSearching {
                 Text(model.drafts.isEmpty ? "Žádné rozepsané zprávy." : "Koncept otevřeš kliknutím.")
                     .font(.system(size: 15)).foregroundStyle(Theme.ter).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.picked.count > 1 {
+                PickedPane()
             } else {
                 DetailPane()
                     .task(id: model.selection) { await model.loadContact() }
@@ -85,9 +87,15 @@ struct MailView: View {
         .focusable()
         .focusEffectDisabled()
         .focused($listFocused)
+        .onKeyPress(.escape) { guard !model.picked.isEmpty else { return .ignored }; model.picked = []; return .handled }
         .onKeyPress(.downArrow) { model.move(1); return .handled }
         .onKeyPress(.upArrow) { model.move(-1); return .handled }
         .onAppear { listFocused = true }
+    }
+
+    /// The conversations top to bottom as the list shows them, for picking a range with ⇧.
+    private var shownOrder: [Int64] {
+        model.box.isMixed || model.isSearching ? groups.flatMap { $0.rows.map(\.id) } : model.rows.map(\.id)
     }
 
     private var groups: [(title: String, rows: [ThreadRow])] {
@@ -99,10 +107,10 @@ struct MailView: View {
     }
 
     private func rowView(_ row: ThreadRow) -> some View {
-        ThreadRowView(row: row, selected: row.id == model.selection,
+        ThreadRowView(row: row, selected: model.isPicked(row.id),
                       account: model.accountId == nil && model.accounts.count > 1 ? model.accounts.first { $0.id == row.accountId } : nil)
             .id(row.id)
-            .onTapGesture { model.show(row.id); listFocused = true }
+            .onTapGesture { model.click(row.id, order: shownOrder); listFocused = true }
             .contextMenu { ThreadMenu(row: row) }
             .onAppear { if row.id == model.rows.last?.id { model.loadMore() } }
     }
@@ -204,6 +212,30 @@ struct ThreadRowView: View {
 
     private var proposal: Proposal? {
         row.proposal.flatMap { try? JSONDecoder().decode(Proposal.self, from: Data($0.utf8)) }
+    }
+}
+
+/// Several conversations picked with ⌘ or ⇧: what can be done with all of them at once.
+struct PickedPane: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let ids = model.selectedIds
+        let unread = model.rows.contains { ids.contains($0.id) && $0.unreadCount > 0 }
+        VStack(spacing: 14) {
+            Text("Vybráno: \(plural(ids.count, "konverzace", "konverzace", "konverzací"))").font(.system(size: 17, weight: .semibold))
+            HStack(spacing: 8) {
+                Button(model.titled(.archive)) { model.archive(ids) }.buttonStyle(PillButtonStyle())
+                Button(model.titled(.trash, "Smazat…")) { model.askTrash(ids) }.buttonStyle(PillButtonStyle(prominent: false))
+                Button(unread ? "Označit jako přečtené" : "Označit jako nepřečtené") { model.setRead(ids, unread) }
+                    .buttonStyle(PillButtonStyle(prominent: false))
+            }
+            Button("Zrušit výběr") { model.picked = [] }.buttonStyle(.link).font(.system(size: 12.5))
+            Text("Další možnosti jsou v nabídce pravého tlačítka. ⌘ přidá nebo ubere jednu zprávu, ⇧ vybere rozsah.")
+                .font(.system(size: 12)).foregroundStyle(Theme.ter).multilineTextAlignment(.center).padding(.top, 6)
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -374,7 +406,7 @@ struct ProposalPanel: View {
                 // Often it is settled already: archive it, nothing sent, nothing left to find later.
                 if proposal.kind != .archive {
                     Button("Archivovat") { model.archive(threadId) }.buttonStyle(PillButtonStyle(prominent: false))
-                        .help("Archivovat bez odpovědi (⌃⌘A)")
+                        .help(model.titled(.archive, "Archivovat bez odpovědi"))
                 }
                 Button("Vyřídím sám") { model.dismiss(threadId) }.buttonStyle(PillButtonStyle(prominent: false))
             }

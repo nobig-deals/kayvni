@@ -11,7 +11,8 @@ struct RootView: View {
     @Environment(\.openSettings) private var openSettings
 
     private var trashTitle: String {
-        guard let id = model.confirmTrash else { return "Smazat konverzaci?" }
+        guard let ids = model.confirmTrash, let id = ids.first else { return "Smazat konverzaci?" }
+        if ids.count > 1 { return "Smazat \(plural(ids.count, "konverzaci", "konverzace", "konverzací"))?" }
         let row = model.detail?.row.id == id ? model.detail?.row : model.rows.first { $0.id == id }
         return row.map { "Smazat konverzaci „\($0.subject)“?" } ?? "Smazat konverzaci?"
     }
@@ -58,7 +59,7 @@ struct RootView: View {
         .confirmationDialog(trashTitle, isPresented: Binding(get: { model.confirmTrash != nil }, set: { if !$0 { model.confirmTrash = nil } }),
                             titleVisibility: .visible) {
             Button("Smazat", role: .destructive) {
-                if let id = model.confirmTrash { model.trash(id) }
+                if let ids = model.confirmTrash { model.trash(ids) }
                 model.confirmTrash = nil
             }
             .keyboardShortcut(.defaultAction)
@@ -69,6 +70,7 @@ struct RootView: View {
         .dialogSuppressionToggle("Neptat se znovu", isSuppressed: $skipTrashConfirm)
         .task {
             Snapshot.scheduleSettingsIfAsked(openSettings)
+            model.installShortcuts()
             if model.pendingOnboarding {
                 model.pendingOnboarding = false
                 try? await Task.sleep(for: .milliseconds(300))
@@ -297,6 +299,7 @@ struct SidebarView: View {
 
 struct TopBar: View {
     @Environment(AppModel.self) private var model
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         @Bindable var model = model
@@ -317,11 +320,12 @@ struct TopBar: View {
                         .buttonStyle(PillButtonStyle(prominent: false, small: true))
                 }
                 ThreadActions()
-                Button { model.newMessage() } label: { Image(systemName: "square.and.pencil") }.buttonStyle(IconButtonStyle()).help("Nová zpráva (⌘N)")
-                    .keyboardShortcut("n", modifiers: .command).disabled(model.accounts.isEmpty)
+                Button { model.newMessage() } label: { Image(systemName: "square.and.pencil") }.buttonStyle(IconButtonStyle()).help(model.titled(.newMessage))
+                    .disabled(model.accounts.isEmpty)
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.ter)
-                    TextField("Hledat", text: $model.search).textFieldStyle(.plain)
+                    TextField("Hledat", text: $model.search).textFieldStyle(.plain).focused($searchFocused)
+                        .onChange(of: model.focusSearch) { _, asked in if asked { searchFocused = true; model.focusSearch = false } }
                 }
                 .padding(.horizontal, 9).frame(width: 190, height: 28)
                 .background(Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))

@@ -38,6 +38,8 @@ enum Snapshot {
         }
         Task {
             try? await Task.sleep(for: .seconds(2.5))
+            // `-picked`: three conversations picked, to see the list and the pane for several.
+            if args.contains("-picked") { model.picked = Set(model.rows.prefix(3).map(\.id)); try? await Task.sleep(for: .seconds(0.5)) }
             save(to: path + ".png")
             model.view = .calendar
             try? await Task.sleep(for: .seconds(1.5))
@@ -54,7 +56,7 @@ enum Snapshot {
         Task {
             try? await Task.sleep(for: .seconds(1))
             open()
-            for tab in ["general", "accounts", "signatures", "claude", "usage", "rules", "advanced"] {
+            for tab in ["general", "accounts", "signatures", "claude", "usage", "shortcuts", "rules", "advanced"] {
                 UserDefaults.standard.set(tab, forKey: "settingsTab")
                 try? await Task.sleep(for: .seconds(0.9))
                 guard let window = NSApp.windows.first(where: { $0.isVisible && $0.identifier?.rawValue.localizedCaseInsensitiveContains("settings") == true }),
