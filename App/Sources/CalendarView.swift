@@ -403,14 +403,15 @@ private struct SuggestionPopover: View {
 struct CalendarBar: View {
     @Environment(AppModel.self) private var model
     @FocusState private var focused: Bool
-    /// Width of the whole bar; a narrow one drops the words on the button and the line about suggestions.
-    let width: CGFloat
+    /// False in a narrow bar: the button keeps only its symbol, and the line about suggestions goes.
+    let words: Bool
+    let status: Bool
 
     var body: some View {
         @Bindable var cal = model.calendar
         let dictation = model.dictation
         let count = cal.suggestions(waiting: model.waitingSubjects).count + cal.pendingInvitations
-        BarPrimaryButton(title: "Nová událost", symbol: "plus", words: width >= 900) {
+        BarPrimaryButton(title: "Nová událost", symbol: "plus", words: words) {
             let day = cal.isThisWeek ? min(max(cal.today, 0), cal.dayCount - 1) : 0
             let start = cal.firstFree(day: day, duration: 60, from: cal.isThisWeek ? cal.nowMinutes : 9 * 60) ?? 12 * 60
             cal.newDraft(day: day, start: start, end: start + 60, account: model.defaultAccount)
@@ -446,7 +447,7 @@ struct CalendarBar: View {
                 Button("Vrátit") { cal.restoreDeleted() }.buttonStyle(.plain).foregroundStyle(Theme.accent).fontWeight(.semibold)
             }
             .font(.system(size: 12.5)).foregroundStyle(Theme.sec)
-        } else if count > 0, width >= 1000 {
+        } else if count > 0, status {
             // Shown only when Claude has something; a week that fits needs no line.
             HStack(spacing: 6) {
                 RoundedRectangle(cornerRadius: 3).strokeBorder(Theme.accent.opacity(0.65), style: StrokeStyle(lineWidth: 1.5, dash: [3, 2])).frame(width: 15, height: 10)

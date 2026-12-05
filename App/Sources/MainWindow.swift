@@ -38,9 +38,10 @@ struct RootView: View {
             GeometryReader { geo in
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        TopBar()
+                        TopBar(mainWidth: geo.size.width)
                         Theme.sep.frame(height: 1)
                         switch model.view {
+                        case .today: TodayView()
                         case .mail: MailView()
                         case .calendar: CalendarView()
                         }
@@ -153,7 +154,21 @@ struct SidebarView: View {
                 .contentShape(Rectangle())
                 .gesture(WindowDragGesture())
 
-            if model.view == .mail {
+            // Dnes comes first in both sidebars: it draws from the mail and the calendar alike.
+            Button { model.view = .today } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "sun.max").font(.system(size: 13)).foregroundStyle(Theme.accent).frame(width: 16)
+                    Text("Dnes")
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 8).frame(height: 30)
+                .background(model.view == .today ? Theme.pick : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).keyboardShortcut("0", modifiers: .command).help("Dnes (⌘0)")
+            .padding(.bottom, model.view == .calendar ? 10 : 0)
+
+            if model.view != .calendar {
                 QueueRow()
                 row(.state(.me), ThreadState.me.symbol, model.counts[.me])
                 row(.state(.them), ThreadState.them.symbol, model.counts[.them])
@@ -261,7 +276,7 @@ struct SidebarView: View {
     private struct QueueRow: View {
         @Environment(AppModel.self) private var model
         var body: some View {
-            Button { model.box = .queue; model.search = "" } label: {
+            Button { model.openBox(.queue) } label: {
                 HStack(spacing: 8) {
                     Group {
                         if model.isTriaging { ProgressView().controlSize(.mini) }
@@ -274,7 +289,7 @@ struct SidebarView: View {
                     if model.queueTotal > 0 { Text("\(model.queueTotal)").font(.system(size: 12)).foregroundStyle(Theme.sec) }
                 }
                 .padding(.horizontal, 8).frame(height: 30)
-                .background(model.box == .queue && !model.isSearching ? Theme.pick : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .background(model.box == .queue && !model.isSearching && model.view == .mail ? Theme.pick : .clear, in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -287,7 +302,7 @@ struct SidebarView: View {
     }
 
     private func row(_ box: Box, _ icon: String, _ count: Int?, tint: Color = Theme.accent) -> some View {
-        Button { model.box = box; model.search = "" } label: {
+        Button { model.openBox(box) } label: {
             HStack(spacing: 8) {
                 Image(systemName: icon).font(.system(size: 13)).foregroundStyle(tint).frame(width: 16)
                 Text(box.title).lineLimit(1)
@@ -295,7 +310,7 @@ struct SidebarView: View {
                 if let count, count > 0 { Text("\(count)").font(.system(size: 12)).foregroundStyle(Theme.sec) }
             }
             .padding(.horizontal, 8).frame(height: 30)
-            .background(model.box == box && !model.isSearching ? Theme.pick : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .background(model.box == box && !model.isSearching && model.view == .mail ? Theme.pick : .clear, in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -305,43 +320,39 @@ struct SidebarView: View {
 struct TopBar: View {
     @Environment(AppModel.self) private var model
     @FocusState private var searchFocused: Bool
+    /// Width of everything right of the sidebar. The view switch keeps its words by this width, the same in every
+    /// view, so it does not change shape when the owner clicks it.
+    let mainWidth: CGFloat
 
     var body: some View {
-        // The bar drops what does not fit: first the status line, then the words on Nová zpráva, then on the view
-        // switch, and last the less used buttons for the conversation.
         GeometryReader { geo in bar(width: geo.size.width) }
             .frame(height: 52)
             .background(Color.white.contentShape(Rectangle()).gesture(WindowDragGesture()))
     }
 
     private func bar(width: CGFloat) -> some View {
-        @Bindable var model = model
-        let words = width >= 730
+        let words = mainWidth >= 900
+        // What the fixed pieces take: the switch, the paddings and the gaps. The bar drops what does not fit: first
+        // the status line, then Odpovědět všem and Přeposlat, and last the words on Nová zpráva.
+        let base: CGFloat = 28 + (words ? 190 : 88) + 40
+        let roomy = width >= base + 132 + 140 + 278
+        let composeWords = roomy || width >= base + 132 + 130 + 206
         return HStack(spacing: 10) {
             HStack(spacing: 0) {
+                // Dnes is a row of the sidebar and belongs to the mail side of the switch.
                 segment("Pošta", "envelope", .mail, words: words).keyboardShortcut("1", modifiers: .command).help("Pošta (⌘1)")
                 segment("Kalendář", "calendar", .calendar, words: words).keyboardShortcut("2", modifiers: .command).help("Kalendář (⌘2)")
             }
             .padding(2)
             .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
 
-            if model.view == .mail {
+            switch model.view {
+            case .mail:
                 // Writing and searching sit on the left, above the list they belong to; the buttons on the right act
                 // on the open conversation.
-                BarPrimaryButton(title: "Nová zpráva", symbol: "square.and.pencil", words: width >= 840) { model.newMessage() }
-                    .help(model.titled(.newMessage)).disabled(model.accounts.isEmpty)
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.ter)
-                    TextField("Hledat v poště", text: $model.search).textFieldStyle(.plain).focused($searchFocused)
-                        .onChange(of: model.focusSearch) { _, asked in if asked { searchFocused = true; model.focusSearch = false } }
-                    if !model.search.isEmpty {
-                        Button { model.search = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)) }
-                            .buttonStyle(.plain).foregroundStyle(Theme.ter).help("Zrušit hledání")
-                    }
-                }
-                .padding(.horizontal, 10).frame(minWidth: 120, idealWidth: 260, maxWidth: 260).frame(height: 32)
-                .background(Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
-                if width >= 960, !status.isEmpty {
+                compose(words: composeWords)
+                searchField
+                if roomy, width >= base + 132 + 260 + 278 + 160, !status.isEmpty {
                     Text(status).font(.system(size: 12.5)).foregroundStyle(Theme.sec).lineLimit(1).layoutPriority(-1)
                 }
                 Spacer(minLength: 0)
@@ -349,13 +360,38 @@ struct TopBar: View {
                     Button("Roztřídit \(model.queue["pending"] ?? 0)") { model.runTriage() }
                         .buttonStyle(PillButtonStyle(prominent: false, small: true))
                 }
-                ThreadActions(compact: width < 640)
-            } else {
-                CalendarBar(width: width)
+                ThreadActions(compact: !roomy)
+            case .today:
+                compose(words: width >= base + 132 + 140)
+                searchField
+                if !status.isEmpty { Text(status).font(.system(size: 12.5)).foregroundStyle(Theme.sec).lineLimit(1).layoutPriority(-1) }
+                Spacer(minLength: 0)
+            case .calendar:
+                CalendarBar(words: width >= base + 700, status: width >= base + 860)
             }
         }
         .padding(.horizontal, 14)
         .frame(height: 52)
+    }
+
+    private func compose(words: Bool) -> some View {
+        BarPrimaryButton(title: "Nová zpráva", symbol: "square.and.pencil", words: words) { model.newMessage() }
+            .help(model.titled(.newMessage)).disabled(model.accounts.isEmpty)
+    }
+
+    private var searchField: some View {
+        @Bindable var model = model
+        return HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.ter)
+            TextField("Hledat v poště", text: $model.search).textFieldStyle(.plain).focused($searchFocused)
+                .onChange(of: model.focusSearch) { _, asked in if asked { searchFocused = true; model.focusSearch = false } }
+            if !model.search.isEmpty {
+                Button { model.search = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)) }
+                    .buttonStyle(.plain).foregroundStyle(Theme.ter).help("Zrušit hledání")
+            }
+        }
+        .padding(.horizontal, 10).frame(minWidth: 120, idealWidth: 260, maxWidth: 260).frame(height: 32)
+        .background(Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
     }
 
     /// What is going on right now: a download, the triage, a notice or an error. Empty when nothing is.
@@ -371,16 +407,17 @@ struct TopBar: View {
     }
 
     private func segment(_ title: String, _ symbol: String, _ view: MainView, words: Bool) -> some View {
-        Button { model.view = view } label: {
+        let on = view == .calendar ? model.view == .calendar : model.view != .calendar
+        return Button { model.view = view } label: {
             HStack(spacing: 6) {
                 Image(systemName: symbol).font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(model.view == view ? Theme.accent : Theme.sec)
+                    .foregroundStyle(on ? Theme.accent : Theme.sec)
                 if words { Text(title).font(.system(size: 13, weight: .medium)).fixedSize() }
             }
-                .foregroundStyle(model.view == view ? Theme.text : Theme.sec)
+                .foregroundStyle(on ? Theme.text : Theme.sec)
                 .padding(.horizontal, 13).frame(height: 28)
                 .background {
-                    if model.view == view {
+                    if on {
                         RoundedRectangle(cornerRadius: 6).fill(.white).shadow(color: .black.opacity(0.14), radius: 1, y: 1)
                     }
                 }

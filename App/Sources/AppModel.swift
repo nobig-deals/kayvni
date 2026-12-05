@@ -47,7 +47,7 @@ extension ThreadState {
     }
 }
 
-enum MainView: String { case mail, calendar }
+enum MainView: String { case today, mail, calendar }
 
 struct Topic: Hashable, Identifiable { var name: String; var open: Int; var id: String { name } }
 
@@ -116,7 +116,12 @@ final class AppModel {
     /// A message waiting out its few seconds before it is sent, so "Vrátit" can still stop it.
     private var pendingSend: Task<Void, Never>?
 
-    var view: MainView = .mail
+    /// The app opens on Dnes: what to handle first, before the lists.
+    var view: MainView = .today { didSet { if view == .today, oldValue != .today { loadToday(); briefIfNeeded() } } }
+    /// What the Dnes page shows: the open conversations, the events of today and tomorrow, and Claude's brief.
+    var today = TodayData()
+    var isBriefing = false
+    var briefProblem = ""
     /// Subjects of threads that still wait for the user; the calendar ties events to them.
     var waitingSubjects: Set<String> = []
     var accounts: [Account] = [] { didSet { if accounts.map(\.id) != oldValue.map(\.id) { loadPhotos() } } }
@@ -148,6 +153,11 @@ final class AppModel {
         didSet { UserDefaults.standard.set(showContact, forKey: "showContact") }
     }
     var topics: [Topic] = []
+    /// The conversation pane is closed: the list takes the whole width as a table, one conversation a line.
+    /// A click on a line opens the conversation again.
+    var detailClosed = UserDefaults.standard.bool(forKey: "detailClosed") {
+        didSet { UserDefaults.standard.set(detailClosed, forKey: "detailClosed") }
+    }
     var selection: Int64? { didSet { if oldValue != selection { loadDetail() } } }
     /// Conversations picked with ⌘ or ⇧ in the list. Two or more: actions from the bar, the menu and the keys go to all of them.
     var picked: Set<Int64> = []
@@ -158,7 +168,14 @@ final class AppModel {
     var focusSearch = false
     var detail: Detail?
     var draft = ""
-    var search = "" { didSet { if oldValue != search { reload(selectFirst: true) } } }
+    var search = "" {
+        didSet {
+            guard oldValue != search else { return }
+            // Searching from Dnes shows the results where the mail is.
+            if isSearching, view == .today { view = .mail }
+            reload(selectFirst: true)
+        }
+    }
     var notice = ""
     var undo: Undo?
     var drafts: [Draft] = []
@@ -209,6 +226,7 @@ final class AppModel {
         if let t = value("-addText") { calendar.addText = t }
         if let b = value("-box"), b == "all" { box = .all }
         reload(selectFirst: true)
+        if view == .today { loadToday() }
         google.onChange = { [weak self] initial in self?.afterSync(initial: initial) }
         // The first read takes long; the lists fill as it goes, and Claude waits for the end (see afterSync).
         google.onProgress = { [weak self] in self?.reload() }
@@ -219,6 +237,7 @@ final class AppModel {
         pendingOnboarding = (google.googleAccounts.isEmpty && !UserDefaults.standard.bool(forKey: "onboardingDone")
             && !args.contains("-snapshot") && !args.contains("-snapshotSettings")) || args.contains("-onboarding")
         Snapshot.scheduleIfAsked(self)
+        briefIfNeeded()
         if args.contains("-incoming") { box = .queue; simulateIncoming() }
         if args.contains("-compose") { newMessage(to: "Radka Lípová <radka@lipa-a-syn.example>", subject: "Harmonogram e-shopu") }
         if let s = value("-select"), let e = calendar.events.first(where: { $0.title.hasPrefix(s) }), let id = e.id { calendar.selected = "e\(id)" }
@@ -287,6 +306,7 @@ final class AppModel {
             if !picked.isEmpty { picked.formIntersection(rows.map(\.id)); if picked.count < 2 { picked = [] } }
             if selectFirst || selection == nil || !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
             loadDetail()
+            if view == .today { loadToday() }
         } catch { notice = "Chyba databáze: \(error)" }
     }
 
@@ -306,8 +326,22 @@ final class AppModel {
 
     /// Moves the selection in the list with the arrow keys.
     func move(_ delta: Int) {
-        guard let i = rows.firstIndex(where: { $0.id == selection }) else { if let id = rows.first?.id { show(id) }; return }
-        show(rows[max(0, min(rows.count - 1, i + delta))].id)
+        guard let i = rows.firstIndex(where: { $0.id == selection }) else { if let id = rows.first?.id { point(id) }; return }
+        point(rows[max(0, min(rows.count - 1, i + delta))].id)
+    }
+
+    /// The arrows show the conversation they land on. In the table nothing is shown, so the line is only marked
+    /// and stays unread.
+    private func point(_ id: Int64) {
+        guard detailClosed else { show(id); return }
+        picked = []
+        selection = id
+    }
+
+    /// Opens the conversation from the table: the pane comes back and the list returns to its column.
+    func open(_ id: Int64) {
+        detailClosed = false
+        show(id)
     }
 
     /// A click in the list. Alone it shows the conversation; with ⌘ it adds it to the picked ones or takes it out,
@@ -327,7 +361,7 @@ final class AppModel {
                 if let only = set.first, only != selection { show(only) }
             }
         } else {
-            show(id)
+            open(id)
         }
     }
 
@@ -789,7 +823,7 @@ final class AppModel {
         view = .mail
         search = ""
         box = .all
-        show(id)
+        open(id)
     }
 
     func openEvent(_ event: CalendarEvent) {

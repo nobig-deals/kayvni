@@ -5,7 +5,7 @@ import SwiftUI
 /// What a key does in the mail view. Each command has one shortcut, changeable in Settings → Zkratky.
 /// The defaults follow Apple Mail, except Archivovat on ⌫, the key a mail list is cleared with.
 enum MailCommand: String, CaseIterable {
-    case archive, trash, done, toggleRead, spam, reply, replyAll, forward, selectAll, newMessage, search
+    case archive, trash, done, toggleRead, spam, reply, replyAll, forward, selectAll, newMessage, search, closeDetail
 
     var title: String {
         switch self {
@@ -20,6 +20,7 @@ enum MailCommand: String, CaseIterable {
         case .selectAll: "Vybrat všechny zprávy"
         case .newMessage: "Nová zpráva"
         case .search: "Hledat"
+        case .closeDetail: "Zavřít zprávu"
         }
     }
 
@@ -36,6 +37,7 @@ enum MailCommand: String, CaseIterable {
         case .selectAll: "checklist"
         case .newMessage: "square.and.pencil"
         case .search: "magnifyingglass"
+        case .closeDetail: "xmark"
         }
     }
 
@@ -52,6 +54,7 @@ enum MailCommand: String, CaseIterable {
         case .selectAll: Shortcut(key: "a", mods: .command)
         case .newMessage: Shortcut(key: "n", mods: .command)
         case .search: Shortcut(key: "f", mods: .command)
+        case .closeDetail: Shortcut(key: "escape")
         }
     }
 }
@@ -175,11 +178,15 @@ extension AppModel {
     }
 
     private func command(for event: NSEvent) -> MailCommand? {
-        guard view == .mail, composing == nil, feedbackFor == nil, confirmTrash == nil,
+        guard view != .calendar, composing == nil, feedbackFor == nil, confirmTrash == nil,
               let window = event.window, window.identifier?.rawValue.hasPrefix("main") == true || window.title == "Kayvni",
               window.attachedSheet == nil, let pressed = Shortcut(event: event) else { return nil }
         let inText = window.firstResponder is NSText
         return MailCommand.allCases.first { command in
+            // On Dnes no conversation is open, so only writing a new message and searching have something to act on.
+            if view == .today, command != .newMessage, command != .search { return false }
+            // Esc is taken only when it has something to do: several picked to let go, or a conversation to close.
+            if command == .closeDetail, picked.isEmpty, detailClosed || box == .drafts { return false }
             guard let own = shortcut(for: command), own == pressed else { return false }
             return !inText || (own.worksInText && !Shortcut.textEditing.contains(own))
         }
@@ -190,6 +197,7 @@ extension AppModel {
         case .newMessage: newMessage(); return
         case .search: focusSearch = true; return
         case .selectAll: if rows.count > 1 { picked = Set(rows.map(\.id)) }; return
+        case .closeDetail: if picked.isEmpty { detailClosed = true } else { picked = [] }; return
         default: break
         }
         let ids = selectedIds
@@ -205,7 +213,7 @@ extension AppModel {
         case .reply: reply(shown)
         case .replyAll: reply(shown, all: true)
         case .forward: forward(shown)
-        case .newMessage, .search, .selectAll: break
+        case .newMessage, .search, .selectAll, .closeDetail: break
         }
     }
 }

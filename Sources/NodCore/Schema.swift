@@ -269,6 +269,20 @@ enum Schema {
                 }
             }
         }
+        m.registerMigration("v13-day-brief") { db in
+            try db.execute(sql: """
+            -- Claude's brief for the Dnes page, one per day and account selection (accountId 0: all accounts).
+            CREATE TABLE day_brief(
+              day TEXT NOT NULL,
+              accountId INTEGER NOT NULL,
+              json TEXT NOT NULL,
+              inputHash TEXT NOT NULL,
+              model TEXT NOT NULL,
+              createdAt INTEGER NOT NULL,
+              PRIMARY KEY(day, accountId)
+            ) WITHOUT ROWID;
+            """)
+        }
         return m
     }
 }

@@ -6,21 +6,29 @@ struct MailView: View {
     @Environment(AppModel.self) private var model
     @FocusState private var listFocused: Bool
 
+    /// The list as a table: the conversation is closed and the box is not the drafts, which have no pane to close.
+    private var table: Bool { model.detailClosed && !(model.box == .drafts && !model.isSearching) }
+
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 if model.box == .drafts, !model.isSearching { draftList }
                 else if model.rows.isEmpty { emptyList } else { list }
-                if let undo = model.undo { undoBar(undo) }
+                if let undo = model.undo { UndoBar(undo: undo) }
             }
-            .frame(width: 350)
-            Theme.sep.frame(width: 1)
-            if model.box == .drafts, !model.isSearching {
+            // With the conversation closed the list is a table over the whole width.
+            .frame(width: table ? nil : 350).frame(maxWidth: table ? .infinity : nil)
+            if table {
+                EmptyView()
+            } else if model.box == .drafts, !model.isSearching {
+                Theme.sep.frame(width: 1)
                 Text(model.drafts.isEmpty ? "Žádné rozepsané zprávy." : "Koncept otevřeš kliknutím.")
                     .font(.system(size: 15)).foregroundStyle(Theme.ter).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.picked.count > 1 {
+                Theme.sep.frame(width: 1)
                 PickedPane()
             } else {
+                Theme.sep.frame(width: 1)
                 DetailPane()
                     .task(id: model.selection) { await model.loadContact() }
             }
@@ -77,6 +85,7 @@ struct MailView: View {
         .focusEffectDisabled()
         .focused($listFocused)
         .onKeyPress(.escape) { guard !model.picked.isEmpty else { return .ignored }; model.picked = []; return .handled }
+        .onKeyPress(.return) { guard table, let id = model.selection else { return .ignored }; model.open(id); return .handled }
         .onKeyPress(.downArrow) { model.move(1); return .handled }
         .onKeyPress(.upArrow) { model.move(-1); return .handled }
         .onAppear { listFocused = true }
@@ -96,8 +105,11 @@ struct MailView: View {
     }
 
     private func rowView(_ row: ThreadRow) -> some View {
-        ThreadRowView(row: row, selected: model.isPicked(row.id),
-                      account: model.accountId == nil && model.accounts.count > 1 ? model.accounts.first { $0.id == row.accountId } : nil)
+        let account = model.accountId == nil && model.accounts.count > 1 ? model.accounts.first { $0.id == row.accountId } : nil
+        return Group {
+            if table { ThreadTableRow(row: row, selected: model.isPicked(row.id), account: account) }
+            else { ThreadRowView(row: row, selected: model.isPicked(row.id), account: account) }
+        }
             .id(row.id)
             .onTapGesture { model.click(row.id, order: shownOrder); listFocused = true }
             .contextMenu { ThreadMenu(row: row) }
@@ -132,8 +144,14 @@ struct MailView: View {
         default: "Tady nic není."
         }
     }
+}
 
-    private func undoBar(_ undo: Undo) -> some View {
+/// The dark bar that says what just happened and takes it back. Under the list in the mail, at the bottom of Dnes.
+struct UndoBar: View {
+    @Environment(AppModel.self) private var model
+    let undo: Undo
+
+    var body: some View {
         HStack(spacing: 10) {
             Text(undo.message).foregroundStyle(.white).lineLimit(3).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
@@ -147,6 +165,71 @@ struct MailView: View {
         .padding(.horizontal, 12).padding(.vertical, 9)
         .background(Color(hex: 0x2C2C2E), in: RoundedRectangle(cornerRadius: 10))
         .padding(.horizontal, 8).padding(.bottom, 8)
+    }
+}
+
+/// A conversation as one line of the table shown while the conversation pane is closed: who, what it is about,
+/// what Claude proposes, and when. Hovering offers archive and delete in place of the date.
+struct ThreadTableRow: View {
+    @Environment(AppModel.self) private var model
+    let row: ThreadRow
+    let selected: Bool
+    var account: Account?
+    @State private var hover = false
+
+    var body: some View {
+        let unread = row.unreadCount > 0
+        HStack(spacing: 10) {
+            Circle().fill(unread ? Theme.accent : .clear).frame(width: 7, height: 7)
+            Text(row.participants).font(.system(size: 13, weight: unread ? .semibold : .regular)).lineLimit(1)
+                .frame(width: 210, alignment: .leading)
+            HStack(spacing: 8) {
+                Text(row.title).font(.system(size: 13, weight: unread ? .semibold : .regular)).lineLimit(1).layoutPriority(1)
+                if row.isInQueue {
+                    QueueStatus(row: row, selected: false)
+                } else if let proposal, row.state != .done {
+                    Text(proposal.short ?? proposal.summary).font(.system(size: 12.5)).lineLimit(1).foregroundStyle(Theme.accent)
+                } else {
+                    Text(row.state == .done ? "Vyřízeno" : row.chip ?? row.snippet).font(.system(size: 12.5)).lineLimit(1).foregroundStyle(Theme.sec)
+                }
+            }
+            Spacer(minLength: 8)
+            if hover {
+                HStack(spacing: 2) {
+                    quick("archivebox", model.titled(.archive)) { model.archive(row.id) }
+                    if row.trashed { quick("arrow.uturn.backward", "Vrátit z koše") { model.restoreFromTrash(row.id) } }
+                    else { quick("trash", model.titled(.trash)) { model.askTrash([row.id]) } }
+                    quick(unread ? "envelope.open" : "envelope.badge", unread ? "Označit jako přečtené" : "Označit jako nepřečtené") { model.setRead(row.id, unread) }
+                }
+            } else {
+                if let account {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color(css: account.color)).frame(width: 7, height: 7)
+                        Text(account.name).font(.system(size: 11.5)).foregroundStyle(Theme.sec).lineLimit(1)
+                    }
+                    .frame(width: 110, alignment: .leading)
+                }
+                Text(shortTime(row.lastDate)).font(.system(size: 12.5, weight: unread ? .semibold : .regular))
+                    .foregroundStyle(unread ? Theme.text : Theme.sec).frame(width: 62, alignment: .trailing)
+            }
+        }
+        .padding(.horizontal, 12).frame(height: 36)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(selected ? Theme.accent.opacity(0.13) : hover ? Theme.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(alignment: .bottom) { Theme.sep.frame(height: 0.5).padding(.horizontal, 12) }
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+    }
+
+    private func quick(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(Color(hex: 0x3A3A3C)).frame(width: 28, height: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help(help)
+    }
+
+    private var proposal: Proposal? {
+        row.proposal.flatMap { try? JSONDecoder().decode(Proposal.self, from: Data($0.utf8)) }
     }
 }
 
@@ -643,7 +726,7 @@ struct ContactSide: View {
     @AppStorage("contactWidth") private var contactWidth = 340.0
 
     var body: some View {
-        let hidden = (model.box == .drafts && !model.isSearching) || model.picked.count > 1
+        let hidden = (model.box == .drafts && !model.isSearching) || model.picked.count > 1 || model.detailClosed
         if !hidden, model.showContact, let person = model.contact {
             // The conversation keeps at least 380 points; the panel gives way first.
             let width = min(contactWidth, max(240, available - 351 - 380))
@@ -682,6 +765,7 @@ struct ResizeHandle: View {
 
 /// One message of the conversation, shown in full: who wrote it, to whom, when, and the text.
 struct MessageCard: View {
+    @Environment(AppModel.self) private var model
     let message: MessageRow
 
     private var name: String {
@@ -709,10 +793,17 @@ struct MessageCard: View {
                     }
                 }
             }
-            Text(message.text ?? "")
+            Text(Links.attributed(message.text ?? ""))
                 .font(.system(size: 14)).lineSpacing(3.5).foregroundStyle(Color(hex: 0x2C2C2E))
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 12)
+                // An e-mail address in the text starts a new message here, not in another mail app.
+                .environment(\.openURL, OpenURLAction { url in
+                    guard url.scheme?.lowercased() == "mailto" else { return .systemAction }
+                    let address = URLComponents(url: url, resolvingAgainstBaseURL: false)?.path ?? ""
+                    model.newMessage(to: address.removingPercentEncoding ?? address)
+                    return .handled
+                })
         }
         .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 16)
         .frame(maxWidth: .infinity, alignment: .leading)

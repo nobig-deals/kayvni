@@ -30,12 +30,14 @@ struct ThreadActions: View {
                 icon("xmark.bin", model.titled(.spam, row.category == .spam ? "Není spam" : "Spam")) {
                     if row.category == .spam { model.file(ids, as: .normal, wholeSender: false) } else { model.file(ids, as: .spam) }
                 }
-                if !many {
+                // The contact panel and closing belong to the open conversation; the table has neither.
+                if !many, !model.detailClosed {
                     Theme.sep.frame(width: 1, height: 20).padding(.horizontal, 6)
                     Button { model.showContact.toggle() } label: {
                         Image(systemName: model.showContact ? "person.crop.square.fill" : "person.crop.square")
                     }
                     .buttonStyle(IconButtonStyle()).help(model.showContact ? "Skrýt kontakt" : "Ukázat kontakt")
+                    icon("xmark", model.titled(.closeDetail, "Zavřít zprávu a ukázat seznam přes celou šířku")) { model.detailClosed = true }
                 }
             }
         }

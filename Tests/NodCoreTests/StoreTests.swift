@@ -417,3 +417,22 @@ private func makeStore() throws -> (Store, Int64) {
     #expect(try store.search("posilam").count == 1)
     #expect(try store.db.write { try Store.repairMojibake($0) } == 0)
 }
+
+@Test func aDayBriefIsKeptPerDayAndAccountAndReplaced() throws {
+    let (store, _) = try makeStore()
+    let first = DayBrief(headline: "Klidný den.", highlights: ["Odpověz Petrovi"], priorities: [.init(threadId: 1, tag: "Čeká 2 dny", why: "Čeká.")], meetings: [], followups: [])
+    try store.saveDayBrief(first, day: "2026-12-06", accountId: 0, inputHash: "a", model: "claude-sonnet-5-5", now: 100)
+    try store.saveDayBrief(DayBrief(headline: "Jen jeden účet.", highlights: [], priorities: [], meetings: [], followups: []),
+                           day: "2026-12-06", accountId: 2, inputHash: "b", model: "claude-sonnet-5-5", now: 100)
+    #expect(try store.dayBrief(day: "2026-12-06", accountId: 0) == StoredDayBrief(brief: first, inputHash: "a", model: "claude-sonnet-5-5", createdAt: 100))
+    #expect(try store.dayBrief(day: "2026-12-07", accountId: 0) == nil)
+
+    let second = DayBrief(headline: "Plný den.", highlights: [], priorities: [], meetings: [.init(eventId: 4, note: "Připrav podklady.", threadIds: [1])], followups: [])
+    try store.saveDayBrief(second, day: "2026-12-06", accountId: 0, inputHash: "c", model: "claude-opus-5-5", now: 200)
+    #expect(try store.dayBrief(day: "2026-12-06", accountId: 0)?.brief == second)
+    #expect(try store.dayBrief(day: "2026-12-06", accountId: 2)?.brief.headline == "Jen jeden účet.")
+
+    // A brief of a later day clears those older than two weeks.
+    try store.saveDayBrief(first, day: "2026-12-25", accountId: 0, inputHash: "d", model: "claude-sonnet-5-5")
+    #expect(try store.dayBrief(day: "2026-12-06", accountId: 0) == nil)
+}

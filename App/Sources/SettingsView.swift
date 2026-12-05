@@ -415,6 +415,7 @@ enum Usage {
         case "draft": "Psaní odpovědí"
         case "person": "Shrnutí lidí"
         case "event": "Čtení událostí z věty"
+        case "today": "Přehled dne"
         default: key
         }
     }

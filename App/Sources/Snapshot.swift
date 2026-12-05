@@ -40,7 +40,21 @@ enum Snapshot {
             try? await Task.sleep(for: .seconds(2.5))
             // `-picked`: three conversations picked, to see the list and the pane for several.
             if args.contains("-picked") { model.picked = Set(model.rows.prefix(3).map(\.id)); try? await Task.sleep(for: .seconds(0.5)) }
+            // `-brief` lets the Dnes page ask Claude, which costs a few cents; without it the page draws what is stored.
+            if model.view == .today {
+                for _ in 0..<60 where model.isBriefing { try? await Task.sleep(for: .seconds(1)) }
+                try? await Task.sleep(for: .seconds(0.5))
+                save(to: path + "-today.png")
+                model.view = .mail
+                try? await Task.sleep(for: .seconds(1.5))
+            }
             save(to: path + ".png")
+            // The same list as a table, with the conversation closed; the setting is put back afterwards.
+            let closed = model.detailClosed
+            model.detailClosed = true
+            try? await Task.sleep(for: .seconds(1))
+            save(to: path + "-table.png")
+            model.detailClosed = closed
             model.view = .calendar
             try? await Task.sleep(for: .seconds(1.5))
             save(to: path + "-cal.png")
