@@ -126,6 +126,8 @@ func setUp(_ script: [(Int, String, [String: String])], rules: String = "", mode
 @Test func jsonThatLeaksIntoATextIsCut() throws {
     #expect(ModelText.clean("Od tebe nic nežádá.\"\n,\"topic\":\"Bristell\"}") == "Od tebe nic nežádá.")
     #expect(ModelText.clean("Napsal \"ahoj\", a pak nic.") == "Napsal \"ahoj\", a pak nic.")
+    #expect(ModelText.clean("Audiboot','tone':'neutral'}}]}") == "Audiboot")
+    #expect(ModelText.clean("O'Brien a spol.") == "O'Brien a spol.")
     let stored = #"{"kind":"archive","label":"Archivovat","summary":"Nic","why":"Nic nežádá.\"\n,\"topic\":\"B\"}"}"#
     #expect(try JSONDecoder().decode(Proposal.self, from: Data(stored.utf8)).why == "Nic nežádá.")
 }
@@ -203,6 +205,14 @@ func setUp(_ script: [(Int, String, [String: String])], rules: String = "", mode
     #expect(try store.requeueBlankTriage() == 1)
     #expect(try store.pendingTriageCount() == 1)
     #expect(try await engine.triage(threadId: id) == .saved)
+    #expect(try store.requeueBlankTriage() == 0)
+}
+
+@Test func spamWithOnlyAnArchiveStepIsKept() async throws {
+    let spam = #"{"state":"fyi","category":"spam","tone":"neutral","chip":"","gist":"","points":[],"topic":"","proposal":{"kind":"archive","label":"Archivovat","short":"Archivovat","summary":"","draft":"","why":"Marketingový e-mail","after":"done"}}"#
+    let (engine, _, store, id) = try setUp([answer(spam)])
+    #expect(try await engine.triage(threadId: id) == .saved)
+    #expect(try store.thread(id)?.title == (try store.thread(id)?.subject))
     #expect(try store.requeueBlankTriage() == 0)
 }
 

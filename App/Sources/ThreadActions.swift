@@ -44,29 +44,61 @@ struct ThreadMenu: View {
     let row: ThreadRow
 
     var body: some View {
-        Button("Odpovědět") { model.reply(row.id) }
-        Button("Odpovědět všem") { model.reply(row.id, all: true) }
-        Button("Přeposlat") { model.forward(row.id) }
+        Button("Odpovědět", systemImage: "arrowshape.turn.up.left") { model.reply(row.id) }
+        Button("Odpovědět všem", systemImage: "arrowshape.turn.up.left.2") { model.reply(row.id, all: true) }
+        Button("Přeposlat", systemImage: "arrowshape.turn.up.right") { model.forward(row.id) }
         Divider()
-        Button(row.unreadCount > 0 ? "Označit jako přečtené" : "Označit jako nepřečtené") { model.setRead(row.id, row.unreadCount > 0) }
-        Button("Archivovat") { model.archive(row.id) }
-        if row.trashed { Button("Vrátit z koše") { model.restoreFromTrash(row.id) } } else { Button("Smazat…") { model.askTrash(row.id) } }
+        if row.unreadCount > 0 {
+            Button("Označit jako přečtené", systemImage: "envelope.open") { model.setRead(row.id, true) }
+        } else {
+            Button("Označit jako nepřečtené", systemImage: "envelope.badge") { model.setRead(row.id, false) }
+        }
+        Button("Archivovat", systemImage: "archivebox") { model.archive(row.id) }
+        if row.trashed {
+            Button("Vrátit z koše", systemImage: "arrow.uturn.backward") { model.restoreFromTrash(row.id) }
+        } else {
+            Button("Smazat…", systemImage: "trash") { model.askTrash(row.id) }
+        }
         Divider()
-        Menu("Přesunout do") {
+        Menu("Přesunout do", systemImage: "arrow.right.circle") {
             ForEach(ThreadState.allCases, id: \.self) { s in
-                Button(s.title) { model.move(row.id, to: s) }.disabled(row.state == s)
+                Button(s.title, systemImage: s.symbol) { model.move(row.id, to: s) }.disabled(row.state == s)
             }
         }
-        Menu("Složka") {
+        Menu("Složka", systemImage: "folder") {
             ForEach(MailCategory.allCases, id: \.self) { c in
-                Button(c.title) { model.file(row.id, as: c, wholeSender: false) }.disabled(row.category == c)
+                Button(c.title, systemImage: c.symbol) { model.file(row.id, as: c, wholeSender: false) }.disabled(row.category == c)
             }
             Divider()
-            Button("Všechna pošta od odesílatele do Newsletterů") { model.file(row.id, as: .newsletter, wholeSender: true) }
-            Button("Všechna pošta od odesílatele do Spamu") { model.file(row.id, as: .spam, wholeSender: true) }
+            Button("Všechna pošta od odesílatele do Newsletterů", systemImage: MailCategory.newsletter.symbol) { model.file(row.id, as: .newsletter, wholeSender: true) }
+            Button("Všechna pošta od odesílatele do Spamu", systemImage: MailCategory.spam.symbol) { model.file(row.id, as: .spam, wholeSender: true) }
         }
         Divider()
-        Button("Claude to zařadil špatně…") { model.feedbackFor = row.id }
+        Button("Claude to zařadil špatně…", systemImage: "exclamationmark.bubble") { model.feedbackFor = row.id }
+    }
+}
+
+/// The SF Symbol each state and folder has in the sidebar, used again in menus.
+extension ThreadState {
+    var symbol: String {
+        switch self {
+        case .me: "arrowshape.turn.up.left"
+        case .them: "clock"
+        case .fyi: "eye"
+        case .done: "checkmark"
+        }
+    }
+}
+
+extension MailCategory {
+    var symbol: String {
+        switch self {
+        case .important: "star"
+        case .normal: "tray"
+        case .newsletter: "newspaper"
+        case .notification: "bell"
+        case .spam: "xmark.bin"
+        }
     }
 }
 

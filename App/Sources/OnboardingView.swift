@@ -15,7 +15,7 @@ struct OnboardingView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if model.onboardingStep != .welcome {
+            if model.onboardingStep != .welcome, !model.addingAccount {
                 HStack(spacing: 6) {
                     ForEach(OnboardingStep.allCases.dropFirst(), id: \.self) { step in
                         Capsule().fill(step.rawValue <= model.onboardingStep.rawValue ? Theme.accent : Color.black.opacity(0.1))
@@ -52,6 +52,7 @@ private struct StepPage<Content: View>: View {
     var next: String = "Pokračovat"
     var canGoOn = true
     var skip: String?
+    var onSkip: (() -> Void)?
     var onNext: (() -> Void)?
     @ViewBuilder var content: Content
 
@@ -67,7 +68,7 @@ private struct StepPage<Content: View>: View {
                 }
                 Spacer()
                 if let skip {
-                    Button(skip) { advance() }.buttonStyle(PillButtonStyle(prominent: false))
+                    Button(skip) { onSkip?() ?? advance() }.buttonStyle(PillButtonStyle(prominent: false)).keyboardShortcut(.cancelAction)
                 }
                 Button(next) { onNext?() ?? advance() }
                     .buttonStyle(PillButtonStyle()).keyboardShortcut(.defaultAction).disabled(!canGoOn).opacity(canGoOn ? 1 : 0.5)
@@ -128,6 +129,8 @@ private struct GoogleStep: View {
     @State private var reuse = false
     @State private var dropping = false
     @State private var checking: Set<Int64> = []
+    /// The account just signed in while adding one; it shows only if Google still needs an API turned on.
+    @State private var added: Int64?
 
     private var emailOK: Bool {
         let parts = email.trimmingCharacters(in: .whitespaces).split(separator: "@")
@@ -136,9 +139,13 @@ private struct GoogleStep: View {
     private var address: String? { emailOK ? email.trimmingCharacters(in: .whitespaces) : nil }
 
     var body: some View {
+        if model.addingAccount { addPage } else { firstRunPage }
+    }
+
+    private var firstRunPage: some View {
         let google = model.google
         let setup = google.googleAccounts.isEmpty || adding
-        StepPage(title: "Připoj Gmail a Google Kalendář",
+        return StepPage(title: "Připoj Gmail a Google Kalendář",
                  text: setup
                     ? "Kayvni nemá vlastní přístup ke Gmailu. Vytvoříš mu ho jednou ve svém účtu Google, zabere to asi dvě minuty. Jdi popořadě."
                     : "Kayvni stáhne poštu za poslední dva měsíce a kalendář na čtyři měsíce dopředu.",
@@ -153,6 +160,23 @@ private struct GoogleStep: View {
                 }
                 if let error { Text(error).foregroundStyle(Color(hex: 0xD92D20)).fixedSize(horizontal: false, vertical: true) }
                 Text("Pošta zůstává v tomhle Macu. Claudovi jde jen nová pošta z posledních 14 dní, a jen když zadáš jeho klíč.")
+                    .font(.system(size: 12)).foregroundStyle(Theme.ter).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// One more account: the four steps, then the sheet closes. Calendars, signature and the Claude key stay as they are.
+    private var addPage: some View {
+        let google = model.google
+        let account = added.flatMap { id in google.googleAccounts.first { $0.id == id } }
+        return StepPage(title: "Přidej účet Google",
+                        text: "Každá adresa potřebuje u Googlu vlastní přístup pro Kayvni. Zabere to asi dvě minuty, jdi popořadě.",
+                        next: "Hotovo", canGoOn: account != nil && google.apisOff[added ?? 0] == nil,
+                        skip: "Zrušit", onSkip: { signIn?.cancel(); model.finishAdding() }, onNext: { model.finishAdding() }) {
+            VStack(alignment: .leading, spacing: 14) {
+                if let account { accountRow(account) } else { guide }
+                if let error { Text(error).foregroundStyle(Color(hex: 0xD92D20)).fixedSize(horizontal: false, vertical: true) }
+                Text("Kalendář a podpis se převezmou z Googlu. Kalendáře změníš v Nastavení → Účty, podpis v Nastavení → Podpisy.")
                     .font(.system(size: 12)).foregroundStyle(Theme.ter).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -184,7 +208,7 @@ private struct GoogleStep: View {
             }
             SetupStep(number: 3, current: current, title: "Načti stažený soubor") {
                 dropZone
-                if adding, google.config != nil, loaded == nil, !reuse {
+                if adding || model.addingAccount, google.config != nil, loaded == nil, !reuse {
                     Button("Mám jeden soubor pro všechny adresy (Google Workspace)") { reuse = true }
                         .buttonStyle(.link).font(.system(size: 12))
                 }
@@ -280,10 +304,13 @@ private struct GoogleStep: View {
         error = nil
         signIn = Task {
             do {
-                _ = try await google.signIn(hint: address)
+                let account = try await google.signIn(hint: address)
                 model.reload()
                 google.start()
                 adding = false; email = ""; opened = false; loaded = nil; reuse = false
+                if model.addingAccount {
+                    if google.apisOff[account.id ?? 0] == nil { model.finishAdding() } else { added = account.id }
+                }
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
             }

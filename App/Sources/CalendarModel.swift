@@ -57,9 +57,13 @@ final class CalendarModel {
     var events: [CalendarEvent] = []
     var settled: Set<String> = []          // suggestions confirmed or thrown away
     var hiddenAccounts: Set<Int64> = []
-    var selected: String?
+    var selected: String? { didSet { if selected == nil, oldValue != nil { closedAt = .now } } }
     /// A new event being drawn or filled in, not saved yet.
-    var draft: CalendarEvent?
+    var draft: CalendarEvent? { didSet { if draft == nil, oldValue != nil { closedAt = .now } } }
+    /// When an event's details last closed. A click outside them closes them and still reaches the grid underneath;
+    /// that click only closes, it does not start a new event.
+    @ObservationIgnored private var closedAt = Date.distantPast
+    var justClosed: Bool { Date().timeIntervalSince(closedAt) < 0.6 }
     /// True while the user is still dragging out a new event; its details wait until they let go.
     var dragging = false
     var addText = "" { didSet { if addText != oldValue { claudeOffer = nil; problem = "" } } }

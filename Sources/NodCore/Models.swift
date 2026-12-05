@@ -193,8 +193,9 @@ public struct Proposal: Codable, Sendable, Hashable {
 /// object, like `…nežádá."\n,"topic":"Bristell"}`; everything from that point is cut.
 public enum ModelText {
     public static func clean(_ text: String) -> String {
-        guard let leak = text.range(of: #""\s*[,}]\s*"[A-Za-z_]+"\s*:"#, options: .regularExpression)
-                ?? text.range(of: #""\s*\}\s*$"#, options: .regularExpression) else { return text }
+        // Single quotes too: Haiku once wrote the rest of the object into a topic as 'tone':'neutral'.
+        guard let leak = text.range(of: #"["']\s*[,}]\s*["'][A-Za-z_]+["']\s*:"#, options: .regularExpression)
+                ?? text.range(of: #"["']\s*\}[\s}\]]*$"#, options: .regularExpression) else { return text }
         return String(text[..<leak.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

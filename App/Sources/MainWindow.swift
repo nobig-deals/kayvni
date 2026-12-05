@@ -6,6 +6,8 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
 
     @AppStorage("skipTrashConfirm") private var skipTrashConfirm = false
+    /// The left column, rail included; the owner drags its right edge to see longer folder and account names.
+    @AppStorage("sidebarWidth") private var sidebarWidth = 260.0
     @Environment(\.openSettings) private var openSettings
 
     private var trashTitle: String {
@@ -15,13 +17,14 @@ struct RootView: View {
     }
 
     var body: some View {
+        let side = min(max(sidebarWidth, 220), 400)
         HStack(spacing: 0) {
             // The status and the spend run under both the rail and the sidebar, with the room of both.
             VStack(spacing: 0) {
                 // The account switcher shows only with more than one account, and the owner can fold it away.
                 HStack(spacing: 0) {
                     if model.showsRail { RailView().frame(width: 56).transition(.move(edge: .leading).combined(with: .opacity)) }
-                    SidebarView().frame(width: model.showsRail ? 204 : 260)
+                    SidebarView().frame(width: side - (model.showsRail ? 56 : 0))
                 }
                 VStack(spacing: 0) {
                     SidebarSyncLine()
@@ -29,7 +32,8 @@ struct RootView: View {
                 }
                 .padding(.horizontal, 12).padding(.bottom, 10)
             }
-            .frame(width: 260)
+            .frame(width: side)
+            ResizeHandle(width: $sidebarWidth, shown: side, range: 220...400, leftPanel: true, line: false)
             VStack(spacing: 0) {
                 TopBar()
                 Theme.sep.frame(height: 1)
@@ -92,8 +96,8 @@ struct RailView: View {
             ForEach(model.accounts) { account in
                 chip(id: account.id, badge: model.badges[account.id ?? 0] ?? 0, help: account.name) { AccountAvatar(account: account) }
                     .contextMenu {
-                        Button("Změnit fotku…") { model.pickPhoto(for: account.id ?? 0) }
-                        if model.photos[account.id ?? 0] != nil { Button("Odebrat fotku") { model.removePhoto(for: account.id ?? 0) } }
+                        Button("Změnit fotku…", systemImage: "photo") { model.pickPhoto(for: account.id ?? 0) }
+                        if model.photos[account.id ?? 0] != nil { Button("Odebrat fotku", systemImage: "trash") { model.removePhoto(for: account.id ?? 0) } }
                     }
             }
             Spacer()
@@ -144,17 +148,17 @@ struct SidebarView: View {
 
             if model.view == .mail {
                 QueueRow()
-                row(.state(.me), "arrowshape.turn.up.left", model.counts[.me])
-                row(.state(.them), "clock", model.counts[.them])
-                row(.state(.fyi), "eye", model.counts[.fyi])
-                row(.state(.done), "checkmark", nil)
+                row(.state(.me), ThreadState.me.symbol, model.counts[.me])
+                row(.state(.them), ThreadState.them.symbol, model.counts[.them])
+                row(.state(.fyi), ThreadState.fyi.symbol, model.counts[.fyi])
+                row(.state(.done), ThreadState.done.symbol, nil)
                 heading("Složky")
-                row(.category(.important), "star", model.unreadByCategory[.important])
-                row(.category(.newsletter), "newspaper", model.unreadByCategory[.newsletter])
-                row(.category(.notification), "bell", model.unreadByCategory[.notification])
+                row(.category(.important), MailCategory.important.symbol, model.unreadByCategory[.important])
+                row(.category(.newsletter), MailCategory.newsletter.symbol, model.unreadByCategory[.newsletter])
+                row(.category(.notification), MailCategory.notification.symbol, model.unreadByCategory[.notification])
                 row(.drafts, "doc", model.drafts.count)
                 row(.all, "envelope", nil)
-                row(.category(.spam), "xmark.bin", model.unreadByCategory[.spam], tint: Theme.sec)
+                row(.category(.spam), MailCategory.spam.symbol, model.unreadByCategory[.spam], tint: Theme.sec)
                 row(.trash, "trash", nil, tint: Theme.sec)
                 if !model.topics.isEmpty {
                     heading("Témata")

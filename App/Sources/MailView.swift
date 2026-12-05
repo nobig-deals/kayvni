@@ -371,6 +371,11 @@ struct ProposalPanel: View {
                 }
                 .buttonStyle(PillButtonStyle()).keyboardShortcut(.defaultAction)
                 .disabled(!events.isEmpty && chosen.isEmpty)
+                // Often it is settled already: archive it, nothing sent, nothing left to find later.
+                if proposal.kind != .archive {
+                    Button("Archivovat") { model.archive(threadId) }.buttonStyle(PillButtonStyle(prominent: false))
+                        .help("Archivovat bez odpovědi (⌃⌘A)")
+                }
                 Button("Vyřídím sám") { model.dismiss(threadId) }.buttonStyle(PillButtonStyle(prominent: false))
             }
             .padding(.top, 14)
@@ -600,15 +605,18 @@ struct TriagePanel: View {
     }
 }
 
-/// A one-point separator whose wider invisible edge drags the panel to its right.
+/// A one-point separator whose wider invisible edge drags the panel to its right, or to its left with `leftPanel`.
 struct ResizeHandle: View {
     @Binding var width: Double
     let shown: Double
     let range: ClosedRange<Double>
+    var leftPanel = false
+    /// Off where the two sides already differ in colour and need no line.
+    var line = true
     @State private var start: Double?
 
     var body: some View {
-        Theme.sep.frame(width: 1)
+        (line ? Theme.sep : Color.clear).frame(width: 1)
             .overlay {
                 Color.clear.frame(width: 9).contentShape(Rectangle())
                     .pointerStyle(.columnResize)
@@ -616,7 +624,8 @@ struct ResizeHandle: View {
                         .onChanged { drag in
                             let from = start ?? shown
                             start = from
-                            width = min(max(from - drag.translation.width, range.lowerBound), range.upperBound)
+                            let moved = leftPanel ? drag.translation.width : -drag.translation.width
+                            width = min(max(from + moved, range.lowerBound), range.upperBound)
                         }
                         .onEnded { _ in start = nil })
             }

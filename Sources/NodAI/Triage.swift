@@ -144,7 +144,8 @@ public struct TriageEngine: Sendable {
         - chip: two or three words naming what is wanted, for a small label. Examples of the kind of \
         thing: wants an answer, wants a document, wants a decision, no answer for 6 days, date to note.
         - gist: one short sentence, at most 80 characters, that says who wants what, from the owner's \
-        side. It replaces the subject line in a narrow list, so it must make sense alone.
+        side. It replaces the subject line in a narrow list, so it must make sense alone. Write it \
+        for spam and newsletters too.
         - points: zero to three facts the owner needs to decide, one short sentence each. Leave it \
         empty when the gist says it all.
         - topic: a short name of the client, project or group this belongs to. Reuse a name from \
@@ -313,8 +314,10 @@ public struct TriageEngine: Sendable {
         guard let out = try? JSONDecoder().decode(TriageOutput.self, from: Data(response.text.utf8)) else {
             throw ClaudeError.badOutput("not the triage schema: \(response.text.prefix(200))")
         }
-        // A blank answer would leave the thread with no title and an empty proposal; it goes back for another try.
-        guard !ModelText.clean(out.gist).isEmpty, out.proposal.kind == .none || !ModelText.clean(out.proposal.label).isEmpty else {
+        // A blank answer would leave the thread with nothing to show; it goes back for another try.
+        // A missing gist alone is fine (the list falls back to the subject), as long as a step is proposed.
+        let proposed = out.proposal.kind != .none && !ModelText.clean(out.proposal.label).isEmpty
+        guard proposed || !ModelText.clean(out.gist).isEmpty else {
             throw ClaudeError.badOutput("blank triage: \(response.text.prefix(200))")
         }
         let p = out.proposal

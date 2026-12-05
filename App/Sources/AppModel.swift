@@ -81,6 +81,8 @@ final class AppModel {
     var showOnboarding = false
     var onboardingStep: OnboardingStep = .welcome
     var pendingOnboarding = false
+    /// Opened to add one more account: only the Google sign-in, none of the first-run setup.
+    var addingAccount = false
     var hasDemo: Bool { accounts.contains { $0.kind == "demo" } }
 
     func finishOnboarding(removeDemo: Bool) {
@@ -89,17 +91,27 @@ final class AppModel {
             accountId = nil
         }
         UserDefaults.standard.set(true, forKey: "onboardingDone")
+        addingAccount = false
         showOnboarding = false
         onboardingStep = .welcome
         reload(selectFirst: true)
     }
 
-    /// Opens onboarding at the Google step, from Settings.
+    /// Opens the Google sign-in, from Settings. With an account in already, calendars, signature and the Claude key
+    /// are set, so only the sign-in shows; the first account still gets the whole setup.
     func addGoogleAccount() {
+        addingAccount = !google.googleAccounts.isEmpty
         onboardingStep = .google
         showOnboarding = true
         NSApp.activate()
         NSApp.windows.first { $0.identifier?.rawValue == "main" || $0.title == "Kayvni" }?.makeKeyAndOrderFront(nil)
+    }
+    /// Closes the add-account sheet. The new account's calendar and signature come from Google and can be changed in Settings.
+    func finishAdding() {
+        addingAccount = false
+        showOnboarding = false
+        onboardingStep = .welcome
+        reload()
     }
     /// A message waiting out its few seconds before it is sent, so "Vrátit" can still stop it.
     private var pendingSend: Task<Void, Never>?

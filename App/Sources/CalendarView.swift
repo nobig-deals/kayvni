@@ -195,7 +195,8 @@ private struct DayColumn: View {
             .background(day >= 5 ? Theme.weekend : .clear)
             .contentShape(Rectangle())
             .onTapGesture(coordinateSpace: .local) { point in
-                guard cal.selected == nil, cal.draft == nil else { cal.selected = nil; cal.draft = nil; return }
+                // With details open, or closed by this very click, a click in the grid only closes them.
+                guard cal.selected == nil, cal.draft == nil, !cal.justClosed else { cal.selected = nil; cal.draft = nil; return }
                 let minutes = start + Int(point.y / hour * 60) / 30 * 30
                 let from = min(max(minutes, start), end - 60)
                 cal.newDraft(day: day, start: from, end: from + 60, account: model.defaultAccount)

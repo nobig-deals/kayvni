@@ -36,11 +36,15 @@ Konverzace, která se od posledního třídění nezměnila, se znovu neposílá
 
 Text, který je platné UTF-8, se čte jako UTF-8, i když hlavička části uvádí windows-1250 nebo latin-2: Gmail ho tak někdy předá a čtení podle hlavičky dělalo z „Dobrý“ „DobrĂ˝“. Takto poškozená těla z dřívějška opravují migrace `v10`/`v11` (`Mojibake.repair`, po jednotlivých písmenech) včetně fulltextu.
 
-Prázdná odpověď (bez shrnutí nebo s návrhem bez popisku) se neuloží a jde na nový pokus. Prázdné výsledky uložené dřív vrátí do fronty `Store.requeueBlankTriage` při startu.
+Prázdná odpověď (bez shrnutí a zároveň bez navrženého kroku s popiskem) se neuloží a jde na nový pokus. Spam jen s „Archivovat“ a bez shrnutí je platná odpověď; seznam pak ukáže předmět. Prázdné výsledky uložené dřív, i odpovědi dřív odmítnuté jako prázdné, vrátí do fronty `Store.requeueBlankTriage` při startu.
 
 Klik na konverzaci (nebo šipky, nebo otevření odjinud) ji označí jako přečtenou i v Gmailu. Automatický výběr po načtení nebo archivaci ne.
 
 Přepínač účtů vlevo se ukáže jen s víc než jedním účtem a jde schovat; účet se pak vybírá z hlavičky panelu. Vlastní fotka účtu leží jako čtverec 160 px v `photos/<id>.png` vedle databáze.
+
+Další účet Google se přidává jen čtyřmi kroky přístupu a přihlášením (`AppModel.addingAccount`). Kalendáře se nastaví na hlavní kalendář účtu, podpis se převezme z Gmailu, klíč Claude zůstává; celý úvodní průvodce dostane jen první účet. Levý panel jde roztáhnout za pravý okraj (220–400 bodů, `sidebarWidth`).
+
+Karta návrhu má vedle hlavního kroku i „Archivovat“ (kromě návrhů, které samy archivují): konverzace odejde z Doručené bez odpovědi. Klik do mřížky kalendáře, kterým se zavírají otevřené detaily události, novou událost nezakládá (`CalendarModel.justClosed`); tu založí jen další klik nebo tažení.
 
 ## Volání Claude API
 
@@ -81,7 +85,7 @@ Odhad, ne měření: 100 nových konverzací denně, 2 000 tokenů na vstupu a 5
 | Claude Sonnet 5.5 (2 / 10 USD) | 0,009 USD | asi 27 USD |
 | Claude Haiku 5.5 (0,10 / 0,50 USD) | 0,00045 USD | asi 1,40 USD |
 
-Model se volí v Nastavení zvlášť pro každou úlohu. Třídění čte každou konverzaci, takže výchozí je Claude Haiku 5.5. Odpověď nebo připomínku pak napíše druhým voláním Claude Sonnet 5.5 (účel `draft`), jen když ji navržený krok potřebuje, asi u třetiny konverzací; Haiku v tom případě nechá `draft` prázdný a do `summary` napíše, co má odpověď říct. Shrnutí lidí a čtení vět pro kalendář jsou na Sonnetu. Textová pole od modelu prochází `ModelText.clean`, který usekne kus JSONu, když se model občas „přeběhne“ do dalšího pole.
+Model se volí v Nastavení zvlášť pro každou úlohu. Třídění čte každou konverzaci, takže výchozí je Claude Haiku 5.5. Odpověď nebo připomínku pak napíše druhým voláním Claude Sonnet 5.5 (účel `draft`), jen když ji navržený krok potřebuje, asi u třetiny konverzací; Haiku v tom případě nechá `draft` prázdný a do `summary` napíše, co má odpověď říct. Shrnutí lidí a čtení vět pro kalendář jsou na Sonnetu. Textová pole od modelu prochází `ModelText.clean`, který usekne kus JSONu, když se model občas „přeběhne“ do dalšího pole, i s jednoduchými uvozovkami (migrace `v12` tak opravila uložená témata).
 
 ## Co ještě není
 

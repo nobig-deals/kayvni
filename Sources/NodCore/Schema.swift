@@ -256,6 +256,19 @@ enum Schema {
         m.registerMigration("v11-mojibake-letters") { db in
             try Store.repairMojibake(db)
         }
+        // Topics with the rest of Claude's answer stuck to them, in single quotes, which the cleanup did not catch before.
+        m.registerMigration("v12-topic-leak") { db in
+            for (table, key) in [("triage", "threadId"), ("thread", "id")] {
+                let rows = try Row.fetchAll(db, sql: "SELECT \(key) AS id, topic FROM \(table) WHERE topic LIKE '%:%' OR topic LIKE '%}%'")
+                for row in rows {
+                    let topic: String = row["topic"]
+                    let clean = ModelText.clean(topic)
+                    if clean != topic {
+                        try db.execute(sql: "UPDATE \(table) SET topic = ? WHERE \(key) = ?", arguments: [clean.isEmpty ? nil : clean, row["id"] as Int64])
+                    }
+                }
+            }
+        }
         return m
     }
 }

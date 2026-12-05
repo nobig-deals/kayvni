@@ -722,11 +722,20 @@ public final class Store: Sendable {
         }
     }
 
-    /// Results Claude left blank (no gist) go back to the queue; the cleared hash makes the next run ask again.
+    /// Results Claude left blank (no gist and no step) go back to the queue; the cleared hash makes the next run ask again.
     @discardableResult
     public func requeueBlankTriage() throws -> Int {
         try db.write { db in
-            let ids = try Int64.fetchAll(db, sql: "SELECT threadId FROM triage WHERE gist = ''")
+            // Blank means no gist and no step to propose; spam with only "Archivovat" is a real answer.
+            let ids = try Int64.fetchAll(db, sql: """
+                SELECT threadId FROM triage WHERE gist = ''
+                AND (proposal IS NULL OR json_extract(proposal, '$.kind') = 'none' OR COALESCE(json_extract(proposal, '$.label'), '') = '')
+                """)
+            // Answers turned down as blank before that rule, the spam among them, get another try.
+            try db.execute(sql: """
+                UPDATE ai_job SET status = 'pending', attempts = 0, runAfter = 0, error = NULL
+                WHERE kind = 'triage' AND status = 'failed' AND error LIKE '%blank triage%'
+                """)
             for id in ids {
                 try db.execute(sql: "UPDATE triage SET inputHash = '' WHERE threadId = ?", arguments: [id])
                 try db.execute(sql: """

@@ -15,6 +15,7 @@ enum Snapshot {
                 try? await Task.sleep(for: .seconds(1))
                 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
                 window.contentView = NSHostingView(rootView: OnboardingView().environment(model))
+                model.addingAccount = args.contains("-adding")
                 for step in OnboardingStep.allCases {
                     model.onboardingStep = step
                     try? await Task.sleep(for: .seconds(1.2))
