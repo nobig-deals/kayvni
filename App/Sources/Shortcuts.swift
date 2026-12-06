@@ -171,10 +171,19 @@ extension AppModel {
     func installShortcuts() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, let command = self.command(for: event) else { return event }
+            guard let self else { return event }
+            if self.takesUndo(event) { self.undoLast(); return nil }
+            guard let command = self.command(for: event) else { return event }
             self.perform(command)
             return nil
         }
+    }
+
+    /// ⌘Z takes back what the bar at the bottom offers to take back, as long as no text has the cursor.
+    private func takesUndo(_ event: NSEvent) -> Bool {
+        guard view != .calendar, composing == nil, undo?.revert != nil, let window = event.window,
+              window.attachedSheet == nil, !(window.firstResponder is NSText) else { return false }
+        return Shortcut(event: event) == Shortcut(key: "z", mods: .command)
     }
 
     private func command(for event: NSEvent) -> MailCommand? {

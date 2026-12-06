@@ -7,6 +7,9 @@ struct ComposeView: View {
     @State var draft: Draft
     @FocusState private var focus: Field?
     private enum Field { case to, cc, subject, body }
+    /// What the app is asking before sending, and what the owner already said to send anyway.
+    @State private var question: SendCheck?
+    @State private var passed: [SendCheck] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -39,14 +42,16 @@ struct ComposeView: View {
 
             Theme.sep.frame(height: 1)
             HStack(spacing: 8) {
-                Button { model.closeComposer(draft, send: true) } label: {
+                Button { send() } label: {
                     HStack(spacing: 6) { Text("Odeslat"); Text("⌘⏎").font(.system(size: 10, weight: .semibold)).opacity(0.75) }
                 }
                 .buttonStyle(PillButtonStyle()).keyboardShortcut(.return, modifiers: .command)
                 .disabled(draft.recipients.trimmingCharacters(in: .whitespaces).isEmpty)
                 Button("Uložit koncept") { model.closeComposer(draft) }.buttonStyle(PillButtonStyle(prominent: false)).keyboardShortcut(.cancelAction)
                 Spacer()
-                Text("Odejde, až bude napojený účet.").font(.system(size: 12)).foregroundStyle(Theme.ter)
+                if model.accounts.first(where: { $0.id == draft.accountId })?.kind != "gmail" {
+                    Text("Ukázkový účet nic neodesílá.").font(.system(size: 12)).foregroundStyle(Theme.ter)
+                }
                 Button { model.closeComposer(draft, discard: true) } label: { Image(systemName: "trash") }.buttonStyle(IconButtonStyle()).help("Zahodit")
             }
             .padding(.horizontal, 18).padding(.vertical, 12)
@@ -56,6 +61,26 @@ struct ComposeView: View {
         .foregroundStyle(Theme.text)
         .background(Color.white)
         .onAppear { focus = draft.recipients.isEmpty ? .to : draft.subject.isEmpty ? .subject : .body }
+        .alert(question?.title ?? "", isPresented: Binding(get: { question != nil }, set: { if !$0 { question = nil } }), presenting: question) { asked in
+            switch asked {
+            case .noSubject:
+                Button("Odeslat bez předmětu") { passed.append(asked); send() }
+                Button("Doplnit předmět", role: .cancel) { focus = .subject }
+            case .attachment:
+                Button("Odeslat i tak") { passed.append(asked); send() }
+                Button("Zpět k psaní", role: .cancel) { focus = .body }
+            }
+        } message: { Text($0.detail) }
+    }
+
+    /// Sends, unless the message has something worth a question first; each question is asked once.
+    private func send() {
+        let signature = (try? model.store.signature(accountId: draft.accountId)) ?? ""
+        if let next = SendCheck.problems(subject: draft.subject, body: draft.body, signature: signature).first(where: { !passed.contains($0) }) {
+            question = next
+        } else {
+            model.closeComposer(draft, send: true)
+        }
     }
 
     private func line(_ label: String, @ViewBuilder field: () -> some View) -> some View {
@@ -92,5 +117,21 @@ struct ComposeView: View {
         draft.accountId = id
         if !old.isEmpty, draft.body.hasSuffix(old) { draft.body = String(draft.body.dropLast(old.count)) + new }
         else if old.isEmpty, !new.isEmpty, draft.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft.body = "\n\n\(new)" }
+    }
+}
+
+private extension SendCheck {
+    var title: String {
+        switch self {
+        case .noSubject: "Zpráva nemá předmět"
+        case .attachment: "Píšeš o příloze, ale zpráva žádnou nemá"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .noSubject: "Bez předmětu se zpráva v cizí poště snadno ztratí."
+        case .attachment(let word): "V textu je „\(word)“. Kayvni zatím posílá jen text, soubor pošli jinou cestou nebo to v textu uprav."
+        }
     }
 }

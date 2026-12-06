@@ -447,3 +447,14 @@ private func makeStore() throws -> (Store, Int64) {
     #expect(try store.messageHTML(messages[0].id) == "<p>Ahoj <b>Radko</b></p>")
     #expect(try store.messageHTML(messages[1].id) == nil)
 }
+
+@Test func aMessageIsQuestionedBeforeSendingOnlyForWhatTheOwnerWrote() {
+    #expect(SendCheck.problems(subject: "Nabídka", body: "Dobrý den,\nposílám shrnutí.") == [])
+    #expect(SendCheck.problems(subject: " ", body: "Ahoj") == [.noSubject])
+    #expect(SendCheck.problems(subject: "Nabídka", body: "V příloze posílám nabídku.") == [.attachment("V příloze")])
+    #expect(SendCheck.problems(subject: "Nabídka", body: "Posílám nabidka-2026.pdf k podpisu") == [.attachment("nabidka-2026.pdf")])
+    #expect(SendCheck.problems(subject: "Nabídka", body: "Uvedu příklad: tři kusy.") == [])
+    // The quoted message and the signature are not the owner's words.
+    let reply = "Díky, souhlasím.\n\nRadka Lípová\nvíce v příloze katalogu\n\nDne 3. 12. Tomáš Beran napsal(a):\n> přikládám smlouvu\n> smlouva.pdf"
+    #expect(SendCheck.problems(subject: "Re: Smlouva", body: reply, signature: "Radka Lípová\nvíce v příloze katalogu") == [])
+}

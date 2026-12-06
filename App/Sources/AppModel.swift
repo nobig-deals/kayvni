@@ -114,7 +114,8 @@ final class AppModel {
         reload()
     }
     /// A message waiting out its few seconds before it is sent, so "Vrátit" can still stop it.
-    private var pendingSend: Task<Void, Never>?
+    /// The message counting down to its sending: the countdown, and the sending itself.
+    private var waitingSend: (timer: Task<Void, Never>, deliver: @MainActor () async -> Void)?
 
     /// The app opens on Dnes: what to handle first, before the lists.
     var view: MainView = .today { didSet { if view == .today, oldValue != .today { loadToday(); briefIfNeeded() } } }
@@ -214,8 +215,11 @@ final class AppModel {
         catch { fatalError("Databázi se nepodařilo otevřít: \(error)") }
         try? store.requeueInterrupted()
         try? store.requeueBlankTriage()
+        // Nothing counts down to its sending after a restart, so a message caught mid-way is a draft again.
+        try? store.unqueueDrafts()
         calendar = CalendarModel(store: store)
         google = GoogleService(store: store)
+        AppDelegate.beforeQuit = { [weak self] in self?.sendWaitingNow() }
         let args = ProcessInfo.processInfo.arguments
         if args.contains("-demo") {
             do { try Demo.reset(store) } catch { notice = "Ukázková data se nepodařilo načíst: \(error)" }
@@ -406,29 +410,48 @@ final class AppModel {
                     revert: { [store] in try? store.saveTriage(record) }, threadId: threadId)
     }
 
-    /// Sends after five seconds; until then the bar offers "Vrátit". A failure puts things back and says why.
+    /// How long a message waits before it leaves, so "Vrátit" can still take it back.
+    static let sendDelay = 10
+
+    /// Sends after `sendDelay` seconds; until then the bar offers "Vrátit". A failure puts things back and says why.
     private func sendLater(accountId: Int64, to: [String], cc: [String], subject: String, body: String, replyTo: Int64?,
                            what: String, revert: @escaping @MainActor () -> Void, onSent: (@MainActor () -> Void)? = nil) {
-        pendingSend?.cancel()
-        let task = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard let self, !Task.isCancelled else { return }
+        // Only the newest message can be taken back; the one before it leaves now.
+        sendWaitingNow()
+        let deliver: @MainActor () async -> Void = { [weak self] in
+            guard let self else { return }
             do {
                 try await self.google.send(accountId: accountId, to: to, cc: cc, subject: subject, body: body, replyTo: replyTo)
                 onSent?()
-                self.undo = Undo(message: "\(what): odesláno.")
+                // A newer message may be counting down by now; its "Vrátit" stays.
+                if self.waitingSend == nil { self.undo = Undo(message: "\(what): odesláno.") }
             } catch {
                 revert()
                 self.undo = Undo(message: "\(what) se neodeslala: \(error.localizedDescription)")
             }
             self.reload()
         }
-        pendingSend = task
-        undo = Undo(message: "\(what) odejde za 5 s.", revert: { [weak self] in
-            task.cancel()
-            self?.pendingSend = nil
+        let timer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.sendDelay))
+            guard let self, !Task.isCancelled else { return }
+            self.waitingSend = nil
+            await deliver()
+        }
+        waitingSend = (timer, deliver)
+        undo = Undo(message: "\(what) odejde za \(Self.sendDelay) s.", revert: { [weak self] in
+            timer.cancel()
+            self?.waitingSend = nil
             revert()
         }, threadId: replyTo)
+    }
+
+    /// Sends the message that is still counting down, without waiting for the rest of its delay.
+    @discardableResult
+    func sendWaitingNow() -> Task<Void, Never>? {
+        guard let waiting = waitingSend else { return nil }
+        waitingSend = nil
+        waiting.timer.cancel()
+        return Task { await waiting.deliver() }
     }
 
     /// After Gmail or Google Calendar brought changes. New mail goes to Claude on its own; a big first backlog waits for a click.
@@ -699,7 +722,12 @@ final class AppModel {
                 let to = Address.list(d.recipients), cc = Address.list(d.cc)
                 sendLater(accountId: d.accountId, to: to, cc: cc, subject: d.subject, body: d.body, replyTo: d.replyToThreadId,
                           what: "Zpráva pro \(to.first.map { Address.parse($0).name.isEmpty ? Address.parse($0).address : Address.parse($0).name } ?? "?")",
-                          revert: { [store] in var back = saved; back.state = "draft"; _ = try? store.saveDraft(back) },
+                          // Taken back, the message opens again as the draft it was.
+                          revert: { [weak self, store] in
+                              var back = saved
+                              back.state = "draft"
+                              self?.composing = (try? store.saveDraft(back)) ?? back
+                          },
                           onSent: { [store] in if let id = saved.id { try? store.deleteDraft(id) } })
             } else if send {
                 undo = Undo(message: "Zpráva čeká v Konceptech. Ukázkový účet nic neodesílá.")

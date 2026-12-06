@@ -657,6 +657,11 @@ public final class Store: Sendable {
         }
     }
 
+    /// Messages marked for sending that never left (the app quit first) are drafts again.
+    public func unqueueDrafts() throws {
+        try db.write { try $0.execute(sql: "UPDATE draft SET state = 'draft' WHERE state = 'queued'") }
+    }
+
     public func deleteDraft(_ id: Int64) throws {
         _ = try db.write { try Draft.deleteOne($0, key: id) }
     }

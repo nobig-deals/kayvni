@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct KayvniApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
     @State private var updater = Updater()
     @AppStorage("menuMail") private var menuMail = true
@@ -50,5 +51,20 @@ struct KayvniApp: App {
         Settings {
             SettingsView().environment(model).environment(updater)
         }
+    }
+}
+
+/// Quitting waits for the message that is still counting down to its sending, so it leaves now and not never.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Starts whatever must finish before the app quits and returns it, or nil when nothing is waiting.
+    @MainActor static var beforeQuit: (() -> Task<Void, Never>?)?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let work = Self.beforeQuit?() else { return .terminateNow }
+        Task {
+            await work.value
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
