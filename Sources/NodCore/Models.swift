@@ -99,16 +99,49 @@ public struct IncomingMessage: Sendable {
     /// What the provider already knows about the mail (Gmail's Promotions tab means a newsletter).
     /// Sets the thread's folder unless the owner chose one; newsletters and notices then skip Claude.
     public var hint: MailCategory?
+    /// How to leave the mailing list the message came from, when its headers say.
+    public var unsubscribe: Unsubscribe?
 
     public init(accountId: Int64, providerId: String, providerThreadId: String, messageIdHeader: String? = nil,
                 date: Int64, fromName: String, fromAddr: String, recipients: [String] = [], subject: String,
                 snippet: String, bodyText: String, bodyHTML: Data? = nil, flags: MessageFlags = [],
-                size: Int = 0, inInbox: Bool = true, hint: MailCategory? = nil) {
+                size: Int = 0, inInbox: Bool = true, hint: MailCategory? = nil, unsubscribe: Unsubscribe? = nil) {
         self.accountId = accountId; self.providerId = providerId; self.providerThreadId = providerThreadId
         self.messageIdHeader = messageIdHeader; self.date = date; self.fromName = fromName; self.fromAddr = fromAddr
         self.recipients = recipients; self.subject = subject; self.snippet = snippet; self.bodyText = bodyText
         self.bodyHTML = bodyHTML; self.flags = flags; self.size = size; self.inInbox = inInbox; self.hint = hint
+        self.unsubscribe = unsubscribe
     }
+}
+
+/// How a mailing list takes an unsubscribe request, from the List-Unsubscribe headers of its mail.
+public struct Unsubscribe: Codable, Sendable, Hashable {
+    /// The list's unsubscribe address on the web.
+    public var url: String?
+    /// The `mailto:` link the list takes requests at, as written (it may carry a subject and a body).
+    public var mailto: String?
+    /// The web address takes the request itself, without a page to click through (RFC 8058), and the mail's
+    /// DKIM signature passed, which the standard asks for before sending one.
+    public var oneClick: Bool
+
+    public init(url: String? = nil, mailto: String? = nil, oneClick: Bool = false) {
+        self.url = url; self.mailto = mailto; self.oneClick = oneClick
+    }
+
+    var json: String? { (try? JSONEncoder().encode(self)).flatMap { String(data: $0, encoding: .utf8) } }
+    init?(json: String?) {
+        guard let json, let value = try? JSONDecoder().decode(Unsubscribe.self, from: Data(json.utf8)) else { return nil }
+        self = value
+    }
+}
+
+/// A conversation's way out of its mailing list, for the reading pane.
+public struct UnsubscribeOffer: Sendable, Hashable {
+    public var how: Unsubscribe
+    public var address: String
+    public var name: String
+    /// When the owner unsubscribed from this sender, nil when not yet.
+    public var doneAt: Int64?
 }
 
 /// One row of a thread list, with Claude's conclusion when there is one.

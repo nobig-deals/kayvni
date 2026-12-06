@@ -518,3 +518,28 @@ private func makeStore() throws -> (Store, Int64) {
     #expect(Snooze.nextWeek.date(now: day(11, 10), calendar: calendar) == day(14, 8))
     #expect(Snooze.nextWeek.date(now: day(13, 10), calendar: calendar) == day(14, 8))
 }
+
+@Test func aMailingListOffersItsWayOutUntilTheOwnerTakesIt() throws {
+    let (store, a) = try makeStore()
+    var letter = msg(a, "m1", thread: "t1", date: 100, from: "Lípa a syn")
+    letter.unsubscribe = Unsubscribe(url: "https://lipa-a-syn.example/u/1", oneClick: true)
+    try store.ingest([letter, msg(a, "m2", thread: "t2", date: 200, subject: "Nabídka"), msg(a, "m3", thread: "t3", date: 300, subject: "Jiná", flags: [.sent])])
+    let ids = Dictionary(uniqueKeysWithValues: try store.threads().map { ($0.subject, $0.id) })
+    let list = try #require(ids["Přístupy do Shoptetu"])
+    let offer = try #require(try store.unsubscribeOffer(forThread: list))
+    #expect(offer.how.oneClick && offer.address == "radka@example.com" && offer.doneAt == nil)
+    #expect(try store.unsubscribeOffer(forThread: try #require(ids["Nabídka"])) == nil)
+    // Mail stored with the current reading is not read again.
+    #expect(try store.messagesToScan(inThread: list).isEmpty)
+
+    try store.markUnsubscribed("Radka@example.com", at: 500)
+    #expect(try store.unsubscribeOffer(forThread: list)?.doneAt == 500)
+    #expect(try store.inboxThreads(fromSender: "radka@example.com").count == 2)
+
+    // A second reading from the provider fills in older mail.
+    try store.db.write { try $0.execute(sql: "UPDATE message SET scanned = 0, unsubscribe = NULL") }
+    #expect(try store.messagesToScan(inThread: list) == ["m1"])
+    try store.saveScan([letter])
+    #expect(try store.unsubscribeOffer(forThread: list)?.how.url == "https://lipa-a-syn.example/u/1")
+    #expect(try store.messagesToScan(inThread: list).isEmpty)
+}

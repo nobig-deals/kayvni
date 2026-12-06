@@ -66,8 +66,8 @@ public final class Store: Sendable {
                 """)
             let insertMessage = try db.cachedStatement(sql: """
                 INSERT INTO message(accountId, threadId, providerId, messageIdHeader, date, fromName, fromAddr,
-                                    recipients, subject, snippet, flags, size)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    recipients, subject, snippet, flags, size, unsubscribe, scanned)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \(Self.scanVersion))
                 ON CONFLICT(accountId, providerId) DO NOTHING
                 RETURNING id
                 """)
@@ -88,7 +88,7 @@ public final class Store: Sendable {
                 let recipients = m.recipients.joined(separator: ", ")
                 let newId = try Int64.fetchOne(insertMessage, arguments: [
                     m.accountId, threadId, m.providerId, m.messageIdHeader, m.date, m.fromName, m.fromAddr,
-                    recipients, m.subject, m.snippet, m.flags.rawValue, m.size,
+                    recipients, m.subject, m.snippet, m.flags.rawValue, m.size, m.unsubscribe?.json,
                 ])
                 touched[threadId] = (touched[threadId] ?? false) || m.inInbox
                 if let hint = m.hint, !m.flags.contains(.sent) { hinted[threadId] = hint }
@@ -288,6 +288,64 @@ public final class Store: Sendable {
             let now = Int64(Date().timeIntervalSince1970)
             try db.execute(sql: "UPDATE triage SET actedAt = ?, state = ?, chip = COALESCE(?, chip) WHERE threadId = ?", arguments: [now, newState.rawValue, chip, threadId])
             try db.execute(sql: "UPDATE thread SET state = ?, note = NULL WHERE id = ?", arguments: [newState.rawValue, threadId])
+        }
+    }
+
+    // MARK: Mailing lists
+
+    /// Version of what is read from a message beyond its text (`message.scanned`). Raise it when more is read,
+    /// and older mail is read again when its conversation is opened.
+    public static let scanVersion = 1
+
+    /// Messages of the conversation worth reading again from the provider: stored before the current
+    /// `scanVersion` and likely to hold something, which is the newest message from the other side.
+    public func messagesToScan(inThread threadId: Int64) throws -> [String] {
+        try db.read {
+            try String.fetchAll($0, sql: """
+                SELECT providerId FROM message WHERE threadId = ? AND flags & 8 = 0 AND scanned < \(Self.scanVersion)
+                ORDER BY date DESC LIMIT 1
+                """, arguments: [threadId])
+        }
+    }
+
+    /// Stores what a second reading of messages found. Every message of the batch counts as read, found or not.
+    public func saveScan(_ batch: [IncomingMessage]) throws {
+        try db.write { db in
+            for m in batch {
+                try db.execute(sql: "UPDATE message SET unsubscribe = ?, scanned = \(Self.scanVersion) WHERE accountId = ? AND providerId = ?",
+                               arguments: [m.unsubscribe?.json, m.accountId, m.providerId])
+            }
+        }
+    }
+
+    /// A message that could not be read again counts as read, so it is not asked for every time.
+    public func markScanned(accountId: Int64, providerId: String) throws {
+        try db.write { try $0.execute(sql: "UPDATE message SET scanned = \(Self.scanVersion) WHERE accountId = ? AND providerId = ?", arguments: [accountId, providerId]) }
+    }
+
+    /// The conversation's way out of its mailing list: from the newest message that says how.
+    public func unsubscribeOffer(forThread threadId: Int64) throws -> UnsubscribeOffer? {
+        try db.read { db in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT m.unsubscribe, m.fromAddr, m.fromName, u.at FROM message m LEFT JOIN unsubscribed u ON u.address = lower(m.fromAddr)
+                WHERE m.threadId = ? AND m.unsubscribe IS NOT NULL AND m.flags & 8 = 0 ORDER BY m.date DESC LIMIT 1
+                """, arguments: [threadId]), let how = Unsubscribe(json: row["unsubscribe"]) else { return nil }
+            return UnsubscribeOffer(how: how, address: row["fromAddr"], name: row["fromName"], doneAt: row["at"])
+        }
+    }
+
+    public func markUnsubscribed(_ address: String, at: Int64 = Int64(Date().timeIntervalSince1970)) throws {
+        try db.write { try $0.execute(sql: "INSERT OR REPLACE INTO unsubscribed(address, at) VALUES (?, ?)", arguments: [address.lowercased(), at]) }
+    }
+
+    /// Conversations still in the inbox with mail from this sender, newest first.
+    public func inboxThreads(fromSender address: String) throws -> [Int64] {
+        try db.read {
+            try Int64.fetchAll($0, sql: """
+                SELECT t.id FROM thread t WHERE t.inInbox = 1 AND t.trashed = 0
+                  AND EXISTS(SELECT 1 FROM message m WHERE m.threadId = t.id AND m.fromAddr = ? COLLATE NOCASE AND m.flags & 8 = 0)
+                ORDER BY t.lastDate DESC
+                """, arguments: [address])
         }
     }
 

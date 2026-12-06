@@ -241,6 +241,9 @@ final class GoogleService {
 
     // MARK: Mail actions
 
+    /// Conversations being read again right now, so one is not asked for twice.
+    private var scanning: Set<Int64> = []
+
     /// Runs a Gmail change for a thread when it belongs to a Google account. Returns false for other accounts.
     @discardableResult
     func onThread(_ threadId: Int64, _ action: @escaping @Sendable (GmailAPI, String) async throws -> Void) -> Bool {
@@ -251,6 +254,29 @@ final class GoogleService {
             catch { errors[ref.accountId] = "Gmail: \(error.localizedDescription)" }
         }
         return true
+    }
+
+    /// Reads again from Gmail the messages of the conversation that were stored before the app looked for more
+    /// in them (`Store.messagesToScan`). Returns whether anything was read.
+    func scan(_ threadId: Int64) async -> Bool {
+        guard !scanning.contains(threadId), let ids = try? store.messagesToScan(inThread: threadId), !ids.isEmpty,
+              let ref = try? store.providerThread(threadId), let account = googleAccounts.first(where: { $0.id == ref.accountId }),
+              let session = session(for: account) else { return false }
+        scanning.insert(threadId)
+        defer { scanning.remove(threadId) }
+        let api = GmailAPI(session: session)
+        var read = false
+        for id in ids {
+            // A message Gmail no longer has, or one in Spam or Trash, has nothing to offer and is not asked for again.
+            guard let message = try? await api.message(id) else { continue }
+            if let incoming = GmailMapper.incoming(message, accountId: ref.accountId, ownAddress: account.email) {
+                try? store.saveScan([incoming])
+            } else {
+                try? store.markScanned(accountId: ref.accountId, providerId: id)
+            }
+            read = true
+        }
+        return read
     }
 
     /// Sends a message from a Google account. Throws when Gmail refuses it.

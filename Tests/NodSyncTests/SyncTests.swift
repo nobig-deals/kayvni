@@ -331,3 +331,20 @@ func gmailMessage(id: String, thread: String, labels: [String], from: String = "
     let body = GoogleCalendarAPI.body(home)
     #expect((body["start"] as? [String: String])?["date"] == day && (body["end"] as? [String: String])?["date"] == next)
 }
+
+@Test func listUnsubscribeHeadersSayHowToLeave() {
+    let pass = "mx.google.com; dkim=pass header.i=@news.example.com; spf=pass"
+    let both = ListUnsubscribe.parse(header: "<mailto:leave@news.example.com?subject=unsubscribe%20me>,\r\n <https://news.example.com/u/abc>",
+                                     post: "List-Unsubscribe=One-Click", authentication: pass)
+    #expect(both == Unsubscribe(url: "https://news.example.com/u/abc", mailto: "mailto:leave@news.example.com?subject=unsubscribe%20me", oneClick: true))
+    // Without a passing signature, or without the list asking for it, the request is not sent by itself.
+    #expect(ListUnsubscribe.parse(header: "<https://news.example.com/u/abc>", post: "List-Unsubscribe=One-Click", authentication: "dkim=fail")?.oneClick == false)
+    #expect(ListUnsubscribe.parse(header: "<https://news.example.com/u/abc>", post: nil, authentication: pass)?.oneClick == false)
+    #expect(ListUnsubscribe.parse(header: "<http://news.example.com/u/abc>", post: "List-Unsubscribe=One-Click", authentication: pass)?.oneClick == false)
+    #expect(ListUnsubscribe.parse(header: "unsubscribe at our site", post: nil, authentication: nil) == nil)
+    #expect(ListUnsubscribe.parse(header: nil, post: nil, authentication: nil) == nil)
+
+    let mail = ListUnsubscribe.mail("mailto:leave@news.example.com?subject=unsubscribe%20me")
+    #expect(mail?.to == "leave@news.example.com" && mail?.subject == "unsubscribe me" && mail?.body == "unsubscribe")
+    #expect(ListUnsubscribe.mail("https://news.example.com") == nil)
+}

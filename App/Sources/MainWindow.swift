@@ -62,6 +62,17 @@ struct RootView: View {
         .sheet(isPresented: Binding(get: { model.feedbackFor != nil }, set: { if !$0 { model.feedbackFor = nil } })) {
             if let id = model.feedbackFor { FeedbackSheet(threadId: id).environment(model) }
         }
+        .confirmationDialog("Odhlásit z rozesílky?", isPresented: Binding(get: { model.unsubscribeAsking != nil }, set: { if !$0 { model.unsubscribeAsking = nil } }),
+                            titleVisibility: .visible) {
+            Button("Odhlásit") {
+                if let id = model.unsubscribeAsking { model.unsubscribe(id) }
+                model.unsubscribeAsking = nil
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Zrušit", role: .cancel) { model.unsubscribeAsking = nil }
+        } message: {
+            Text(model.unsubscribeAsking.map(model.unsubscribeExplanation) ?? "")
+        }
         .sheet(isPresented: Binding(get: { model.snoozeAsking != nil }, set: { if !$0 { model.snoozeAsking = nil } })) {
             if let ids = model.snoozeAsking { SnoozeSheet(ids: ids).environment(model) }
         }

@@ -62,6 +62,8 @@ struct Detail {
     var addedEvents: [CalendarEvent] = []
     /// When the conversation comes back if nobody answers, nil without a reminder.
     var reminderDue: Int64?
+    /// The way out of the mailing list the conversation came from.
+    var unsubscribe: UnsubscribeOffer?
 }
 
 /// The last change, kept so it can be taken back.
@@ -152,6 +154,8 @@ final class AppModel {
     var feedbackFor: Int64?
     /// Conversations waiting for the owner to confirm the move to the trash.
     var confirmTrash: [Int64]?
+    /// The conversation whose mailing list the owner is about to leave, while the app asks first.
+    var unsubscribeAsking: Int64?
     /// Conversations whose snooze time is being picked in a sheet.
     var snoozeAsking: [Int64]?
     var snoozedCount = 0
@@ -343,6 +347,9 @@ final class AppModel {
         if detail?.row.id != id || detail?.triage != triage { draft = triage?.proposalValue?.draft ?? "" }
         detail = Detail(row: row, triage: triage, messages: (try? store.messages(inThread: id)) ?? [],
                         addedEvents: (try? store.events(forThread: id)) ?? [], reminderDue: try? store.replyReminder(threadId: id))
+        // Spam is never offered a way out: answering it tells its sender that the address is read.
+        if row.category != .spam, !row.trashed { detail?.unsubscribe = try? store.unsubscribeOffer(forThread: id) }
+        scanIfNeeded(id)
     }
 
     /// Moves the selection in the list with the arrow keys.

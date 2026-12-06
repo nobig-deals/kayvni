@@ -301,6 +301,20 @@ enum Schema {
             ) WITHOUT ROWID;
             """)
         }
+        m.registerMigration("v15-unsubscribe") { db in
+            try db.execute(sql: """
+            -- How to leave the mailing list a message came from (JSON of `Unsubscribe`), read from its headers.
+            -- `scanned` is the version of that reading (`Store.scanVersion`); mail stored before it has 0 and is read
+            -- again from the provider when its conversation is opened.
+            ALTER TABLE message ADD COLUMN unsubscribe TEXT;
+            ALTER TABLE message ADD COLUMN scanned INTEGER NOT NULL DEFAULT 0;
+            -- Senders the owner unsubscribed from, and when.
+            CREATE TABLE unsubscribed(
+              address TEXT PRIMARY KEY,
+              at INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            """)
+        }
         return m
     }
 }

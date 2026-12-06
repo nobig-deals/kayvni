@@ -217,7 +217,9 @@ enum Demo {
             IncomingMessage(accountId: i.account, providerId: "demo-\(i.key)", providerThreadId: "demo-\(i.key)", date: now - i.ago,
                             fromName: i.from, fromAddr: i.addr ?? addresses[i.key] ?? "\(i.key)@example.com", subject: i.subject,
                             snippet: String(i.body.replacingOccurrences(of: "\n", with: " ").prefix(120)), bodyText: i.body,
-                            flags: i.mine ? [.sent] : i.unread ? [.unread] : [])
+                            flags: i.mine ? [.sent] : i.unread ? [.unread] : [],
+                            // The sample newsletter can be left like a real one; the address leads nowhere.
+                            unsubscribe: i.category == .newsletter ? Unsubscribe(url: "https://\(i.key).example/odhlasit") : nil)
         })
         let rows = try store.threads(limit: 50)
         for i in items {

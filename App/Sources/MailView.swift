@@ -389,9 +389,13 @@ struct DetailPane: View {
                         AddedEventsPanel(events: detail.addedEvents).padding(.top, 18)
                     }
 
-                    Text(detail.messages.count == 1 ? "Původní zpráva" : "Původní zprávy (\(detail.messages.count))")
-                        .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.sec)
-                        .padding(.top, 28).padding(.bottom, 8)
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(detail.messages.count == 1 ? "Původní zpráva" : "Původní zprávy (\(detail.messages.count))")
+                            .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.sec)
+                        Spacer()
+                        if let offer = detail.unsubscribe { UnsubscribeLink(threadId: detail.row.id, offer: offer).font(.system(size: 12.5)) }
+                    }
+                    .padding(.top, 28).padding(.bottom, 8)
                     VStack(alignment: .leading, spacing: 10) {
                         // The newest messages are drawn as their senders laid them out; see `MessageBody.rich`.
                         ForEach(Array(detail.messages.reversed().enumerated()), id: \.element.id) { index, message in

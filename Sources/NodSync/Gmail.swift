@@ -143,6 +143,8 @@ public enum GmailMapper {
         let recipients = ["To", "Cc"].compactMap { m.header($0) }.map(MIMEWords.decode).filter { !$0.isEmpty }
         let text = content.plain ?? content.html.map(HTMLText.plain) ?? ""
         let hint: MailCategory? = labels.contains("CATEGORY_PROMOTIONS") ? .newsletter : labels.contains("CATEGORY_SOCIAL") ? .notification : nil
+        let unsubscribe = flags.contains(.sent) ? nil : ListUnsubscribe.parse(
+            header: m.header("List-Unsubscribe"), post: m.header("List-Unsubscribe-Post"), authentication: m.header("Authentication-Results"))
         return IncomingMessage(
             accountId: accountId, providerId: m.id, providerThreadId: m.threadId,
             messageIdHeader: m.header("Message-ID") ?? m.header("Message-Id"),
@@ -151,7 +153,7 @@ public enum GmailMapper {
             subject: MIMEWords.decode(m.header("Subject") ?? ""),
             snippet: HTMLText.entities(m.snippet ?? ""), bodyText: text,
             bodyHTML: content.html.map { Data($0.utf8) }, flags: flags, size: m.sizeEstimate ?? 0,
-            inInbox: labels.contains("INBOX"), hint: hint)
+            inInbox: labels.contains("INBOX"), hint: hint, unsubscribe: unsubscribe)
     }
 
     /// The readable parts of a MIME tree: first plain text, first HTML, and whether files are attached.
@@ -193,6 +195,37 @@ public enum GmailMapper {
             }
             return String(decoding: data, as: UTF8.self)
         }
+    }
+}
+
+/// Reads the List-Unsubscribe headers of a message (RFC 2369 and RFC 8058).
+public enum ListUnsubscribe {
+    /// `header` is List-Unsubscribe ("<https://…>, <mailto:…>"), `post` is List-Unsubscribe-Post and
+    /// `authentication` the receiving server's Authentication-Results. Nil when the header names no usable way.
+    public static func parse(header: String?, post: String?, authentication: String?) -> Unsubscribe? {
+        guard let header else { return nil }
+        var url: String?, mailto: String?
+        for part in header.split(separator: "<", omittingEmptySubsequences: false).dropFirst() {
+            guard let end = part.firstIndex(of: ">") else { continue }
+            let link = part[..<end].filter { !$0.isWhitespace }
+            let lower = link.lowercased()
+            if lower.hasPrefix("https://") || lower.hasPrefix("http://") { if url == nil, URL(string: link) != nil { url = link } }
+            else if lower.hasPrefix("mailto:"), link.contains("@") { if mailto == nil { mailto = link } }
+        }
+        guard url != nil || mailto != nil else { return nil }
+        // One click only over https, when the list asks for it, and when the mail's signature passed.
+        let asked = post?.lowercased().replacingOccurrences(of: " ", with: "").contains("list-unsubscribe=one-click") == true
+        let signed = authentication?.lowercased().contains("dkim=pass") == true
+        return Unsubscribe(url: url, mailto: mailto, oneClick: asked && signed && url?.lowercased().hasPrefix("https://") == true)
+    }
+
+    /// A `mailto:` link as the message to send: where to, and the subject and text the list asked for.
+    public static func mail(_ mailto: String) -> (to: String, subject: String, body: String)? {
+        guard let parts = URLComponents(string: mailto), parts.scheme?.lowercased() == "mailto" else { return nil }
+        let to = (parts.path.removingPercentEncoding ?? parts.path).trimmingCharacters(in: .whitespaces)
+        guard to.contains("@") else { return nil }
+        func item(_ name: String) -> String? { parts.queryItems?.first { $0.name.lowercased() == name }?.value }
+        return (to, item("subject") ?? "unsubscribe", item("body") ?? "unsubscribe")
     }
 }
 
