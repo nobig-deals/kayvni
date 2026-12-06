@@ -458,3 +458,63 @@ private func makeStore() throws -> (Store, Int64) {
     let reply = "Díky, souhlasím.\n\nRadka Lípová\nvíce v příloze katalogu\n\nDne 3. 12. Tomáš Beran napsal(a):\n> přikládám smlouvu\n> smlouva.pdf"
     #expect(SendCheck.problems(subject: "Re: Smlouva", body: reply, signature: "Radka Lípová\nvíce v příloze katalogu") == [])
 }
+
+@Test func aSnoozedThreadLeavesItsListAndComesBackOnTop() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 100), msg(a, "m2", thread: "t2", date: 200, subject: "Nabídka")])
+    let old = try #require(try store.threads().last)
+    try store.setState(old.id, .me)
+    try store.snooze(old.id, until: 1_000)
+    #expect(try store.threads(ThreadFilter(state: .me)).isEmpty)
+    #expect(try store.stateCounts()[.me] == nil)
+    #expect(try store.threads(ThreadFilter(snoozed: true)).map(\.id) == [old.id])
+    #expect(try store.threads().count == 2)
+    #expect(try store.snoozedCount() == 1)
+
+    #expect(try store.wakeSnoozed(now: 999) == 0)
+    #expect(try store.wakeSnoozed(now: 1_000) == 1)
+    let back = try #require(try store.threads(ThreadFilter(state: .me)).first)
+    #expect(back.id == old.id && back.note == "woke" && back.snoozedUntil == nil && back.lastDate == 1_000)
+    #expect(try store.threads().first?.id == old.id)
+
+    // New mail from the other side ends a snooze at once.
+    try store.snooze(old.id, until: 5_000)
+    try store.ingest([msg(a, "m3", thread: "t1", date: 2_000, body: "ještě jedna věc")])
+    #expect(try store.thread(old.id)?.snoozedUntil == nil)
+}
+
+@Test func aReplyReminderBringsBackOnlyAnUnansweredThread() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 100, flags: [.sent]), msg(a, "m2", thread: "t2", date: 100, subject: "Nabídka", flags: [.sent])])
+    let ids = Dictionary(uniqueKeysWithValues: try store.threads().map { ($0.subject, $0.id) })
+    let silent = try #require(ids["Přístupy do Shoptetu"]), answered = try #require(ids["Nabídka"])
+    for (thread, id) in [("t1", silent), ("t2", answered)] {
+        try store.setState(id, .them)
+        try store.setReplyReminder(accountId: a, providerThreadId: thread, dueAt: 1_000, sentAt: 100)
+    }
+    #expect(try store.replyReminder(threadId: silent) == 1_000)
+    try store.ingest([msg(a, "m3", thread: "t2", date: 500, subject: "Nabídka", body: "díky, beru")])
+
+    #expect(try store.fireReplyReminders(now: 900) == 0)
+    #expect(try store.replyReminder(threadId: answered) == nil)
+    #expect(try store.fireReplyReminders(now: 1_000) == 1)
+    let back = try #require(try store.thread(silent))
+    #expect(back.state == .me && back.note == "noReply" && back.lastDate == 1_000)
+    #expect(try store.thread(answered)?.state == .them)
+    #expect(try store.replyReminder(threadId: silent) == nil)
+}
+
+@Test func snoozeChoicesLandOnTheRightMorning() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Europe/Prague")!
+    func day(_ d: Int, _ h: Int) -> Date { calendar.date(from: DateComponents(year: 2026, month: 12, day: d, hour: h))! }
+    // 7 December 2026 is a Monday.
+    #expect(Snooze.laterToday.date(now: day(7, 10), calendar: calendar) == day(7, 18))
+    #expect(Snooze.laterToday.date(now: day(7, 17), calendar: calendar) == nil)
+    #expect(Snooze.tomorrow.date(now: day(7, 10), calendar: calendar) == day(8, 8))
+    #expect(Snooze.weekend.date(now: day(7, 10), calendar: calendar) == day(12, 9))
+    #expect(Snooze.weekend.date(now: day(12, 10), calendar: calendar) == nil)
+    #expect(Snooze.nextWeek.date(now: day(7, 10), calendar: calendar) == day(14, 8))
+    #expect(Snooze.nextWeek.date(now: day(11, 10), calendar: calendar) == day(14, 8))
+    #expect(Snooze.nextWeek.date(now: day(13, 10), calendar: calendar) == day(14, 8))
+}

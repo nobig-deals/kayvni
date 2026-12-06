@@ -283,6 +283,24 @@ enum Schema {
             ) WITHOUT ROWID;
             """)
         }
+        m.registerMigration("v14-snooze") { db in
+            try db.execute(sql: """
+            -- A snoozed conversation is out of its lists until this time. `note` says why a conversation came back
+            -- on its own: 'woke' after a snooze, 'noReply' when a reminder found no answer.
+            ALTER TABLE thread ADD COLUMN snoozedUntil INTEGER;
+            ALTER TABLE thread ADD COLUMN note TEXT;
+            CREATE INDEX thread_snoozed ON thread(snoozedUntil) WHERE snoozedUntil IS NOT NULL;
+            -- "Remind me if nobody answers": chosen while writing, set once the message is sent.
+            ALTER TABLE draft ADD COLUMN remindDays INTEGER;
+            CREATE TABLE reply_reminder(
+              accountId INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+              providerThreadId TEXT NOT NULL,
+              dueAt INTEGER NOT NULL,
+              sentAt INTEGER NOT NULL,
+              PRIMARY KEY(accountId, providerThreadId)
+            ) WITHOUT ROWID;
+            """)
+        }
         return m
     }
 }

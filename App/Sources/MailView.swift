@@ -258,7 +258,10 @@ struct ThreadRowView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if row.isInQueue {
                     QueueStatus(row: row, selected: selected)
-                } else if let proposal, row.state != .done {
+                } else if let note = row.appNote {
+                    // Snoozed, or back on its own: that is why the row is where it is.
+                    Text(note).font(.system(size: 12.5)).lineLimit(1).foregroundStyle(selected ? Color.white.opacity(0.85) : Theme.warnText)
+} else if let proposal, row.state != .done {
                     Text(proposal.short ?? proposal.summary).font(.system(size: 12.5)).lineLimit(1)
                         .foregroundStyle(selected ? Color.white.opacity(0.85) : Theme.accent)
                 } else {
@@ -327,6 +330,7 @@ struct DetailPane: View {
                     }
                     HStack(spacing: 6) {
                         StateChip(state: detail.row.state, text: detail.row.state == .done ? "Vyřízeno" : detail.row.chip ?? "Neroztříděno")
+                        if let note = detail.row.appNote { StateChip(state: .them, text: note) }
                         if let tone = detail.triage?.tone.flatMap(Tone.init(rawValue:)), tone != .neutral {
                             Text(tone.title).font(.system(size: 12, weight: .semibold)).foregroundStyle(ContactPanel.color(tone).mix(with: .black, by: 0.25))
                                 .padding(.horizontal, 9).padding(.vertical, 2).background(ContactPanel.color(tone).opacity(0.14), in: Capsule())
@@ -341,6 +345,12 @@ struct DetailPane: View {
                     }
                     if detail.row.isInQueue || detail.row.state == nil {
                         TriagePanel(row: detail.row).padding(.bottom, 14)
+                    }
+                    if detail.row.snoozedUntil != nil {
+                        waitingLine("Konverzace je odložená a vrátí se sama.", "Vrátit teď") { model.unsnooze([detail.row.id]) }
+                    }
+                    if let due = detail.reminderDue {
+                        waitingLine("Když nikdo neodpoví, vrátí se \(AppModel.dayAndTime(due)).", "Zrušit připomenutí") { model.cancelReminder(detail.row.id) }
                     }
                     Text(detail.row.title)
                         .font(.system(size: 22, weight: .semibold)).tracking(-0.25)
@@ -416,6 +426,17 @@ struct DetailPane: View {
 
     private func accountName(_ id: Int64) -> String {
         model.accounts.first { $0.id == id }.map { ", účet \($0.name)" } ?? ""
+    }
+}
+
+extension DetailPane {
+    /// One line under the chips about something the conversation is waiting for, with the way to call it off.
+    func waitingLine(_ text: String, _ button: String, _ action: @escaping () -> Void) -> some View {
+        HStack(spacing: 10) {
+            Text(text).foregroundStyle(Theme.sec)
+            Button(button, action: action).buttonStyle(PillButtonStyle(prominent: false, small: true))
+        }
+        .font(.system(size: 12.5)).padding(.top, 10)
     }
 }
 

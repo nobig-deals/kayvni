@@ -135,6 +135,10 @@ public struct ThreadRow: Codable, Sendable, Identifiable, Hashable, FetchableRec
     /// Where the thread is in Claude's queue: "pending", "running", "failed"; "done" or nil when nothing is waiting.
     public var jobStatus: String?
     public var jobError: String?
+    /// Out of its lists until this time.
+    public var snoozedUntil: Int64?
+    /// Why the conversation came back on its own: "woke" after a snooze, "noReply" when a reminder found no answer.
+    public var note: String?
     /// Claude is about to read it, is reading it, or could not.
     public var isInQueue: Bool { jobStatus == "pending" || jobStatus == "running" || jobStatus == "failed" }
 }
@@ -342,8 +346,13 @@ public struct ThreadFilter: Sendable, Hashable {
     public var trashed: Bool
     /// Only threads waiting for Claude, being read, or failed.
     public var queue: Bool
-    public init(accountId: Int64? = nil, state: ThreadState? = nil, topic: String? = nil, category: MailCategory? = nil, trashed: Bool = false, queue: Bool = false) {
+    /// True shows only the snoozed conversations. Otherwise a list narrowed to a state, topic, folder or the queue
+    /// leaves them out, and the unnarrowed one (all mail) keeps them.
+    public var snoozed: Bool
+    public init(accountId: Int64? = nil, state: ThreadState? = nil, topic: String? = nil, category: MailCategory? = nil, trashed: Bool = false,
+                queue: Bool = false, snoozed: Bool = false) {
         self.accountId = accountId; self.state = state; self.topic = topic; self.category = category; self.trashed = trashed; self.queue = queue
+        self.snoozed = snoozed
     }
 }
 
@@ -355,6 +364,8 @@ public struct ThreadSnapshot: Sendable, Hashable, FetchableRecord, Decodable {
     public var categoryByUser: Bool
     public var trashed: Bool
     public var inInbox: Bool
+    public var snoozedUntil: Int64?
+    public var note: String?
 }
 
 /// The owner corrected Claude's sorting of one thread.
@@ -463,6 +474,8 @@ public struct Draft: Codable, Sendable, Identifiable, Hashable, FetchableRecord,
     /// "draft" while being written, "queued" once the user pressed send.
     public var state: String
     public var updatedAt: Int64
+    /// Days after sending when the conversation comes back if nobody answered; nil for no reminder.
+    public var remindDays: Int?
     public static let databaseTableName = "draft"
 
     public init(accountId: Int64, recipients: String = "", cc: String = "", subject: String = "", body: String = "", replyToThreadId: Int64? = nil) {

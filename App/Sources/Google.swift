@@ -254,7 +254,9 @@ final class GoogleService {
     }
 
     /// Sends a message from a Google account. Throws when Gmail refuses it.
-    func send(accountId: Int64, to: [String], cc: [String], subject: String, body: String, replyTo threadId: Int64?) async throws {
+    /// Returns Gmail's id of the conversation the message is in.
+    @discardableResult
+    func send(accountId: Int64, to: [String], cc: [String], subject: String, body: String, replyTo threadId: Int64?) async throws -> String {
         guard let account = googleAccounts.first(where: { $0.id == accountId }), let session = session(for: account) else {
             throw GoogleError.auth("Účet není připojený ke Googlu.")
         }
@@ -267,7 +269,8 @@ final class GoogleService {
         let sender = try await GmailAPI(session: session).sendAs().first { $0.isPrimary == true }
         let mail = MailComposer(fromName: sender?.displayName ?? "", fromAddress: account.email, to: to, cc: cc, subject: subject, body: body,
                                 inReplyTo: references.last, references: references)
-        try await GmailAPI(session: session).send(raw: mail.raw, threadId: providerThread)
+        let sent = try await GmailAPI(session: session).send(raw: mail.raw, threadId: providerThread)
         await sync(account, calendars: false)
+        return sent.threadId
     }
 }

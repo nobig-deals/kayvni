@@ -48,6 +48,15 @@ struct ComposeView: View {
                 .buttonStyle(PillButtonStyle()).keyboardShortcut(.return, modifiers: .command)
                 .disabled(draft.recipients.trimmingCharacters(in: .whitespaces).isEmpty)
                 Button("Uložit koncept") { model.closeComposer(draft) }.buttonStyle(PillButtonStyle(prominent: false)).keyboardShortcut(.cancelAction)
+                Menu {
+                    ForEach(RemindAfter.allCases, id: \.self) { after in Button(after.title) { draft.remindDays = after.rawValue } }
+                    if draft.remindDays != nil { Divider(); Button("Nepřipomínat") { draft.remindDays = nil } }
+                } label: {
+                    Label(RemindAfter(rawValue: draft.remindDays ?? 0).map { "Připomenout: \($0.title.lowercased())" } ?? "Připomenout, když neodpoví",
+                          systemImage: draft.remindDays == nil ? "bell" : "bell.fill")
+                }
+                .menuStyle(.button).buttonStyle(PillButtonStyle(prominent: false)).fixedSize()
+                .help("Když do té doby nikdo neodpoví, konverzace se vrátí nahoru do Čeká na tebe")
                 Spacer()
                 if model.accounts.first(where: { $0.id == draft.accountId })?.kind != "gmail" {
                     Text("Ukázkový účet nic neodesílá.").font(.system(size: 12)).foregroundStyle(Theme.ter)

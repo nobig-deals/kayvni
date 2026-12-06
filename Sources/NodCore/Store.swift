@@ -81,6 +81,7 @@ public final class Store: Sendable {
             var result = IngestResult()
             var touched: [Int64: Bool] = [:]   // threadId -> still in inbox
             var toTriage = Set<Int64>()
+            var arrived = Set<Int64>()         // threads with a new message from the other side
 
             for m in batch {
                 guard let threadId = try Int64.fetchOne(upsertThread, arguments: [m.accountId, m.providerThreadId, m.subject]) else { continue }
@@ -97,6 +98,7 @@ public final class Store: Sendable {
                     continue
                 }
                 result.inserted += 1
+                if !m.flags.contains(.sent) { arrived.insert(threadId) }
                 if !m.bodyText.isEmpty || m.bodyHTML != nil {
                     try insertBody.execute(arguments: [messageId, m.bodyText, m.bodyHTML])
                 }
@@ -120,6 +122,10 @@ public final class Store: Sendable {
                 WHERE id = ?
                 """)
             for (threadId, inInbox) in touched { try refresh.execute(arguments: [inInbox, threadId]) }
+            // New mail from the other side ends a snooze and the note about why the thread came back.
+            for threadId in arrived {
+                try db.execute(sql: "UPDATE thread SET snoozedUntil = NULL, note = NULL WHERE id = ? AND (snoozedUntil IS NOT NULL OR note IS NOT NULL)", arguments: [threadId])
+            }
             for (threadId, category) in hinted {
                 try db.execute(sql: "UPDATE thread SET category = ? WHERE id = ? AND categoryByUser = 0", arguments: [category.rawValue, threadId])
                 if category.skipsTriage { toTriage.remove(threadId) }
@@ -144,7 +150,7 @@ public final class Store: Sendable {
     private static let threadColumns = """
         t.id, t.accountId, t.subject, t.snippet, t.participants, t.lastDate, t.messageCount, t.unreadCount,
         t.state, t.topic, t.category, t.trashed, g.chip, g.gist, CASE WHEN g.actedAt IS NULL THEN g.proposal END AS proposal, g.actedAt,
-        j.status AS jobStatus, j.error AS jobError
+        j.status AS jobStatus, j.error AS jobError, t.snoozedUntil, t.note
         """
     private static let joins = "LEFT JOIN triage g ON g.threadId = t.id LEFT JOIN ai_job j ON j.threadId = t.id AND j.kind = 'triage'"
 
@@ -158,6 +164,8 @@ public final class Store: Sendable {
         conditions.append(filter.trashed ? "t.trashed = 1" : "t.trashed = 0")
         if let c = filter.category { conditions.append("t.category = ?"); args.append(c.rawValue) }
         else if !filter.trashed { conditions.append("COALESCE(t.category, '') != 'spam'") }
+        if filter.snoozed { conditions.append("t.snoozedUntil IS NOT NULL") }
+        else if filter.state != nil || filter.topic != nil || filter.category != nil || filter.queue { conditions.append("t.snoozedUntil IS NULL") }
         if let c = cursor { conditions.append("(t.lastDate, t.id) < (?, ?)"); args.append(c.lastDate); args.append(c.id) }
         args.append(limit)
         if filter.queue {
@@ -189,7 +197,7 @@ public final class Store: Sendable {
         try db.read { db in
             let rows = try Row.fetchAll(db, sql: """
                 SELECT state, COUNT(*) AS n FROM thread
-                WHERE state IS NOT NULL AND state != 'done' AND trashed = 0 AND COALESCE(category, '') != 'spam'
+                WHERE state IS NOT NULL AND state != 'done' AND trashed = 0 AND snoozedUntil IS NULL AND COALESCE(category, '') != 'spam'
                   \(accountId == nil ? "" : "AND accountId = ?")
                 GROUP BY state
                 """, arguments: accountId.map { [$0] } ?? [])
@@ -204,7 +212,7 @@ public final class Store: Sendable {
         try db.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT topic, COUNT(*) AS n FROM thread
-                WHERE topic IS NOT NULL AND state IS NOT NULL AND state != 'done' AND trashed = 0 AND COALESCE(category, '') != 'spam'
+                WHERE topic IS NOT NULL AND state IS NOT NULL AND state != 'done' AND trashed = 0 AND snoozedUntil IS NULL AND COALESCE(category, '') != 'spam'
                   \(accountId == nil ? "" : "AND accountId = ?")
                 GROUP BY topic ORDER BY n DESC, topic
                 """, arguments: accountId.map { [$0] } ?? []).map { (name: $0["topic"], open: $0["n"]) }
@@ -279,7 +287,90 @@ public final class Store: Sendable {
         try db.write { db in
             let now = Int64(Date().timeIntervalSince1970)
             try db.execute(sql: "UPDATE triage SET actedAt = ?, state = ?, chip = COALESCE(?, chip) WHERE threadId = ?", arguments: [now, newState.rawValue, chip, threadId])
-            try db.execute(sql: "UPDATE thread SET state = ? WHERE id = ?", arguments: [newState.rawValue, threadId])
+            try db.execute(sql: "UPDATE thread SET state = ?, note = NULL WHERE id = ?", arguments: [newState.rawValue, threadId])
+        }
+    }
+
+    // MARK: Snooze and reply reminders
+
+    /// Takes the conversation out of its lists until `until`.
+    public func snooze(_ threadId: Int64, until: Int64) throws {
+        try db.write { try $0.execute(sql: "UPDATE thread SET snoozedUntil = ?, note = NULL WHERE id = ?", arguments: [until, threadId]) }
+    }
+
+    /// Brings a snoozed conversation back now, where it was.
+    public func unsnooze(_ threadId: Int64) throws {
+        try db.write { try $0.execute(sql: "UPDATE thread SET snoozedUntil = NULL WHERE id = ?", arguments: [threadId]) }
+    }
+
+    public func snoozedCount(accountId: Int64? = nil) throws -> Int {
+        try db.read {
+            try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM thread WHERE snoozedUntil IS NOT NULL AND trashed = 0 \(accountId == nil ? "" : "AND accountId = ?")",
+                             arguments: accountId.map { [$0] } ?? []) ?? 0
+        }
+    }
+
+    /// Conversations whose snooze ran out come back to the top of their list, marked as returned. Returns how many.
+    @discardableResult
+    public func wakeSnoozed(now: Int64 = Int64(Date().timeIntervalSince1970)) throws -> Int {
+        try db.write { db in
+            try db.execute(sql: "UPDATE thread SET snoozedUntil = NULL, note = 'woke', lastDate = ? WHERE snoozedUntil <= ?", arguments: [now, now])
+            return db.changesCount
+        }
+    }
+
+    /// Asks for the conversation back at `dueAt` unless the other side answers after `sentAt`.
+    public func setReplyReminder(accountId: Int64, providerThreadId: String, dueAt: Int64, sentAt: Int64 = Int64(Date().timeIntervalSince1970)) throws {
+        try db.write {
+            try $0.execute(sql: """
+                INSERT INTO reply_reminder(accountId, providerThreadId, dueAt, sentAt) VALUES (?, ?, ?, ?)
+                ON CONFLICT(accountId, providerThreadId) DO UPDATE SET dueAt = excluded.dueAt, sentAt = excluded.sentAt
+                """, arguments: [accountId, providerThreadId, dueAt, sentAt])
+        }
+    }
+
+    /// When the conversation's reminder is due, nil when it has none.
+    public func replyReminder(threadId: Int64) throws -> Int64? {
+        try db.read {
+            try Int64.fetchOne($0, sql: """
+                SELECT r.dueAt FROM reply_reminder r JOIN thread t ON t.accountId = r.accountId AND t.providerThreadId = r.providerThreadId
+                WHERE t.id = ?
+                """, arguments: [threadId])
+        }
+    }
+
+    public func clearReplyReminder(threadId: Int64) throws {
+        try db.write {
+            try $0.execute(sql: """
+                DELETE FROM reply_reminder WHERE (accountId, providerThreadId) IN (SELECT accountId, providerThreadId FROM thread WHERE id = ?)
+                """, arguments: [threadId])
+        }
+    }
+
+    /// Goes through the reminders: an answered one is dropped, a due one without an answer puts its conversation
+    /// on top of "waiting for me", marked as unanswered. Returns how many conversations came back.
+    @discardableResult
+    public func fireReplyReminders(now: Int64 = Int64(Date().timeIntervalSince1970)) throws -> Int {
+        try db.write { db in
+            var fired = 0
+            for r in try Row.fetchAll(db, sql: "SELECT accountId, providerThreadId, dueAt, sentAt FROM reply_reminder") {
+                let accountId: Int64 = r["accountId"], provider: String = r["providerThreadId"], dueAt: Int64 = r["dueAt"], sentAt: Int64 = r["sentAt"]
+                let drop = { try db.execute(sql: "DELETE FROM reply_reminder WHERE accountId = ? AND providerThreadId = ?", arguments: [accountId, provider]) }
+                guard let threadId = try Int64.fetchOne(db, sql: "SELECT id FROM thread WHERE accountId = ? AND providerThreadId = ?", arguments: [accountId, provider]) else {
+                    // The sent message has not been read back from the provider yet; a week past due it never will be.
+                    if dueAt + 7 * 86_400 < now { try drop() }
+                    continue
+                }
+                let answered = try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM message WHERE threadId = ? AND date > ? AND flags & 8 = 0)",
+                                                 arguments: [threadId, sentAt]) ?? false
+                if answered { try drop(); continue }
+                guard dueAt <= now else { continue }
+                try db.execute(sql: "UPDATE thread SET state = 'me', note = 'noReply', snoozedUntil = NULL, lastDate = ? WHERE id = ? AND trashed = 0", arguments: [now, threadId])
+                try db.execute(sql: "UPDATE triage SET state = 'me' WHERE threadId = ?", arguments: [threadId])
+                try drop()
+                fired += 1
+            }
+            return fired
         }
     }
 
@@ -291,7 +382,7 @@ public final class Store: Sendable {
             var out: [MailCategory: Int] = [:]
             for r in try Row.fetchAll(db, sql: """
                 SELECT category, COUNT(*) AS n FROM thread
-                WHERE trashed = 0 AND unreadCount > 0 AND category IS NOT NULL \(accountId == nil ? "" : "AND accountId = ?")
+                WHERE trashed = 0 AND unreadCount > 0 AND category IS NOT NULL AND snoozedUntil IS NULL \(accountId == nil ? "" : "AND accountId = ?")
                 GROUP BY category
                 """, arguments: accountId.map { [$0] } ?? []) {
                 if let c = MailCategory(rawValue: r["category"]) { out[c] = r["n"] }
@@ -301,20 +392,21 @@ public final class Store: Sendable {
     }
 
     public func snapshot(_ threadId: Int64) throws -> ThreadSnapshot? {
-        try db.read { try ThreadSnapshot.fetchOne($0, sql: "SELECT id, state, category, categoryByUser, trashed, inInbox FROM thread WHERE id = ?", arguments: [threadId]) }
+        try db.read { try ThreadSnapshot.fetchOne($0, sql: "SELECT id, state, category, categoryByUser, trashed, inInbox, snoozedUntil, note FROM thread WHERE id = ?", arguments: [threadId]) }
     }
 
     public func restore(_ s: ThreadSnapshot) throws {
         try db.write {
-            try $0.execute(sql: "UPDATE thread SET state = ?, category = ?, categoryByUser = ?, trashed = ?, inInbox = ? WHERE id = ?",
-                           arguments: [s.state, s.category, s.categoryByUser, s.trashed, s.inInbox, s.id])
+            try $0.execute(sql: """
+                UPDATE thread SET state = ?, category = ?, categoryByUser = ?, trashed = ?, inInbox = ?, snoozedUntil = ?, note = ? WHERE id = ?
+                """, arguments: [s.state, s.category, s.categoryByUser, s.trashed, s.inInbox, s.snoozedUntil, s.note, s.id])
         }
     }
 
     /// The owner moved a thread to another state.
     public func setState(_ threadId: Int64, _ state: ThreadState) throws {
         try db.write { db in
-            try db.execute(sql: "UPDATE thread SET state = ? WHERE id = ?", arguments: [state.rawValue, threadId])
+            try db.execute(sql: "UPDATE thread SET state = ?, note = NULL WHERE id = ?", arguments: [state.rawValue, threadId])
             try db.execute(sql: "UPDATE triage SET state = ? WHERE threadId = ?", arguments: [state.rawValue, threadId])
         }
     }
@@ -328,7 +420,7 @@ public final class Store: Sendable {
     public func archive(_ threadId: Int64) throws {
         try db.write { db in
             let now = Int64(Date().timeIntervalSince1970)
-            try db.execute(sql: "UPDATE thread SET inInbox = 0, state = 'done' WHERE id = ?", arguments: [threadId])
+            try db.execute(sql: "UPDATE thread SET inInbox = 0, state = 'done', note = NULL, snoozedUntil = NULL WHERE id = ?", arguments: [threadId])
             try db.execute(sql: "UPDATE triage SET state = 'done', actedAt = COALESCE(actedAt, ?) WHERE threadId = ?", arguments: [now, threadId])
         }
     }

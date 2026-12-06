@@ -75,14 +75,15 @@ public struct GmailAPI: Sendable {
         _ = try await session.data("POST", url("threads/\(id)/untrash"))
     }
 
-    /// Sends a message built by `MailComposer`; returns Gmail's id of the sent message.
+    public struct Sent: Decodable, Sendable { public var id: String; public var threadId: String }
+
+    /// Sends a message built by `MailComposer`; returns Gmail's ids of the sent message and of its conversation.
     @discardableResult
-    public func send(raw: String, threadId: String?) async throws -> String {
-        struct Sent: Decodable { var id: String }
+    public func send(raw: String, threadId: String?) async throws -> Sent {
         var object: [String: Any] = ["raw": raw]
         if let threadId { object["threadId"] = threadId }
         await session.spend(100)
-        return try await session.json(Sent.self, url("messages/send"), method: "POST", body: try JSONSerialization.data(withJSONObject: object)).id
+        return try await session.json(Sent.self, url("messages/send"), method: "POST", body: try JSONSerialization.data(withJSONObject: object))
     }
 
     public struct SendAs: Decodable, Sendable {

@@ -62,6 +62,9 @@ struct RootView: View {
         .sheet(isPresented: Binding(get: { model.feedbackFor != nil }, set: { if !$0 { model.feedbackFor = nil } })) {
             if let id = model.feedbackFor { FeedbackSheet(threadId: id).environment(model) }
         }
+        .sheet(isPresented: Binding(get: { model.snoozeAsking != nil }, set: { if !$0 { model.snoozeAsking = nil } })) {
+            if let ids = model.snoozeAsking { SnoozeSheet(ids: ids).environment(model) }
+        }
         .confirmationDialog(trashTitle, isPresented: Binding(get: { model.confirmTrash != nil }, set: { if !$0 { model.confirmTrash = nil } }),
                             titleVisibility: .visible) {
             Button("Smazat", role: .destructive) {
@@ -174,6 +177,7 @@ struct SidebarView: View {
                 row(.state(.them), ThreadState.them.symbol, model.counts[.them])
                 row(.state(.fyi), ThreadState.fyi.symbol, model.counts[.fyi])
                 row(.state(.done), ThreadState.done.symbol, nil)
+                if model.snoozedCount > 0 || model.box == .snoozed { row(.snoozed, "moon.zzz", model.snoozedCount, tint: Theme.sec) }
                 heading("Složky")
                 row(.category(.important), MailCategory.important.symbol, model.unreadByCategory[.important])
                 row(.category(.newsletter), MailCategory.newsletter.symbol, model.unreadByCategory[.newsletter])

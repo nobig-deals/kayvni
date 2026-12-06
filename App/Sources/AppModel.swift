@@ -15,6 +15,8 @@ enum Box: Hashable {
     case topic(String)
     case category(MailCategory)
     case trash
+    /// Conversations put away until a chosen time.
+    case snoozed
 
     var title: String {
         switch self {
@@ -25,6 +27,7 @@ enum Box: Hashable {
         case .topic(let name): name
         case .category(let c): c.title
         case .trash: "Koš"
+        case .snoozed: "Odložené"
         }
     }
     /// Lists that mix states are shown in groups.
@@ -57,6 +60,8 @@ struct Detail {
     var messages: [MessageRow]
     /// Events this conversation's proposal put in the calendar.
     var addedEvents: [CalendarEvent] = []
+    /// When the conversation comes back if nobody answers, nil without a reminder.
+    var reminderDue: Int64?
 }
 
 /// The last change, kept so it can be taken back.
@@ -147,6 +152,10 @@ final class AppModel {
     var feedbackFor: Int64?
     /// Conversations waiting for the owner to confirm the move to the trash.
     var confirmTrash: [Int64]?
+    /// Conversations whose snooze time is being picked in a sheet.
+    var snoozeAsking: [Int64]?
+    var snoozedCount = 0
+    private var ticker: Task<Void, Never>?
     /// The person behind the selected conversation, for the contact panel.
     var contact: ContactProfile?
     var summarizing: String?
@@ -242,6 +251,12 @@ final class AppModel {
             && !args.contains("-snapshot") && !args.contains("-snapshotSettings")) || args.contains("-onboarding")
         Snapshot.scheduleIfAsked(self)
         briefIfNeeded()
+        ticker = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.wake()
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
         if args.contains("-incoming") { box = .queue; simulateIncoming() }
         if args.contains("-compose") { newMessage(to: "Radka Lípová <radka@lipa-a-syn.example>", subject: "Harmonogram e-shopu") }
         if let s = value("-select"), let e = calendar.events.first(where: { $0.title.hasPrefix(s) }), let id = e.id { calendar.selected = "e\(id)" }
@@ -267,6 +282,7 @@ final class AppModel {
         case .topic(let t): ThreadFilter(accountId: accountId, topic: t)
         case .category(let c): ThreadFilter(accountId: accountId, category: c)
         case .trash: ThreadFilter(accountId: accountId, trashed: true)
+        case .snoozed: ThreadFilter(accountId: accountId, snoozed: true)
         case .all, .drafts: ThreadFilter(accountId: accountId)
         }
     }
@@ -299,6 +315,7 @@ final class AppModel {
             counts = try store.stateCounts(accountId: accountId)
             unreadByCategory = try store.unreadByCategory(accountId: accountId)
             queue = try store.queueCounts(accountId: accountId)
+            snoozedCount = try store.snoozedCount(accountId: accountId)
             badges = [:]
             for a in accounts { if let id = a.id { badges[id] = try store.stateCounts(accountId: id)[.me] ?? 0 } }
             topics = try store.topics(accountId: accountId).map { Topic(name: $0.name, open: $0.open) }
@@ -325,7 +342,7 @@ final class AppModel {
         let triage = try? store.triage(forThread: id)
         if detail?.row.id != id || detail?.triage != triage { draft = triage?.proposalValue?.draft ?? "" }
         detail = Detail(row: row, triage: triage, messages: (try? store.messages(inThread: id)) ?? [],
-                        addedEvents: (try? store.events(forThread: id)) ?? [])
+                        addedEvents: (try? store.events(forThread: id)) ?? [], reminderDue: try? store.replyReminder(threadId: id))
     }
 
     /// Moves the selection in the list with the arrow keys.
@@ -415,13 +432,17 @@ final class AppModel {
 
     /// Sends after `sendDelay` seconds; until then the bar offers "Vrátit". A failure puts things back and says why.
     private func sendLater(accountId: Int64, to: [String], cc: [String], subject: String, body: String, replyTo: Int64?,
-                           what: String, revert: @escaping @MainActor () -> Void, onSent: (@MainActor () -> Void)? = nil) {
+                           what: String, remindDays: Int? = nil, revert: @escaping @MainActor () -> Void, onSent: (@MainActor () -> Void)? = nil) {
         // Only the newest message can be taken back; the one before it leaves now.
         sendWaitingNow()
         let deliver: @MainActor () async -> Void = { [weak self] in
             guard let self else { return }
             do {
-                try await self.google.send(accountId: accountId, to: to, cc: cc, subject: subject, body: body, replyTo: replyTo)
+                let thread = try await self.google.send(accountId: accountId, to: to, cc: cc, subject: subject, body: body, replyTo: replyTo)
+                if let remindDays {
+                    let now = Int64(Date().timeIntervalSince1970)
+                    try? self.store.setReplyReminder(accountId: accountId, providerThreadId: thread, dueAt: now + Int64(remindDays) * 86_400, sentAt: now)
+                }
                 onSent?()
                 // A newer message may be counting down by now; its "Vrátit" stays.
                 if self.waitingSend == nil { self.undo = Undo(message: "\(what): odesláno.") }
@@ -529,7 +550,7 @@ final class AppModel {
     }
 
     /// Applies one change to each conversation, mirrors it to Gmail, and offers one "Vrátit" for all of them.
-    private func change(_ ids: [Int64], _ message: String, remote: Remote? = nil, _ body: (Int64) throws -> Void) {
+    func change(_ ids: [Int64], _ message: String, remote: Remote? = nil, _ body: (Int64) throws -> Void) {
         guard let first = ids.first else { return }
         let saved = ids.map { id in (id: id, snapshot: try? store.snapshot(id), record: try? store.triage(forThread: id)) }
         advance(from: ids) { for id in ids { try body(id) } }
@@ -722,6 +743,7 @@ final class AppModel {
                 let to = Address.list(d.recipients), cc = Address.list(d.cc)
                 sendLater(accountId: d.accountId, to: to, cc: cc, subject: d.subject, body: d.body, replyTo: d.replyToThreadId,
                           what: "Zpráva pro \(to.first.map { Address.parse($0).name.isEmpty ? Address.parse($0).address : Address.parse($0).name } ?? "?")",
+                          remindDays: d.remindDays,
                           // Taken back, the message opens again as the draft it was.
                           revert: { [weak self, store] in
                               var back = saved

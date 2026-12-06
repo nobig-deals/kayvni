@@ -22,6 +22,8 @@ struct ThreadActions: View {
                     Theme.sep.frame(width: 1, height: 20).padding(.horizontal, 6)
                 }
                 icon("archivebox", model.titled(.archive)) { model.archive(ids) }
+                Menu { SnoozeChoices(ids: ids) } label: { Image(systemName: "moon.zzz") }
+                    .menuStyle(.button).buttonStyle(IconButtonStyle()).menuIndicator(.hidden).fixedSize().help("Odložit na později")
                 if row.trashed {
                     icon("arrow.uturn.backward", model.titled(.trash, "Vrátit z koše")) { model.restoreFromTrash(ids) }
                 } else {
@@ -72,6 +74,16 @@ struct ThreadMenu: View {
                 Button("Označit jako nepřečtené", systemImage: "envelope.badge") { model.setRead(ids, false) }
             }
             Button("Archivovat", systemImage: "archivebox") { model.archive(ids) }
+            if row.snoozedUntil != nil {
+                Button("Vrátit z odložení", systemImage: "sunrise") { model.unsnooze(ids) }
+            } else {
+                Menu("Odložit", systemImage: "moon.zzz") { SnoozeChoices(ids: ids) }
+            }
+            if !many, row.state == .them {
+                Menu("Připomenout, když neodpoví", systemImage: "bell") {
+                    ForEach(RemindAfter.allCases, id: \.self) { after in Button(after.title) { model.remind(row.id, in: after.rawValue) } }
+                }
+            }
             if model.triaged(ids) {
                 Button("Vyřídím sám", systemImage: "checkmark") { model.dismiss(ids) }
             }
