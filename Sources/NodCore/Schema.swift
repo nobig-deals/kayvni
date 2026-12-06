@@ -315,6 +315,17 @@ enum Schema {
             ) WITHOUT ROWID;
             """)
         }
+        m.registerMigration("v16-invitations") { db in
+            try db.execute(sql: """
+            -- The invitation a message carries (JSON of `Invite`), read from its text/calendar part.
+            ALTER TABLE message ADD COLUMN invite TEXT;
+            -- The event's id shared by every calendar it is in, which is how an invitation finds its event,
+            -- and the owner's answer: '' when not invited, else needsAction, accepted, tentative or declined.
+            ALTER TABLE event ADD COLUMN icalUID TEXT;
+            ALTER TABLE event ADD COLUMN myResponse TEXT NOT NULL DEFAULT '';
+            CREATE INDEX event_ical ON event(icalUID) WHERE icalUID IS NOT NULL;
+            """)
+        }
         return m
     }
 }

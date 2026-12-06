@@ -382,6 +382,9 @@ struct DetailPane: View {
                         .padding(.top, 14).padding(.leading, 4)
                     }
 
+                    if let card = detail.invite {
+                        InvitePanel(threadId: detail.row.id, card: card).padding(.top, 18)
+                    }
                     if let proposal = detail.triage?.proposalValue, detail.triage?.actedAt == nil, detail.row.state != .done {
                         ProposalPanel(threadId: detail.row.id, proposal: proposal).padding(.top, 18)
                     }

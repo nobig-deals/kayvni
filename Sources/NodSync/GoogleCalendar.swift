@@ -47,6 +47,8 @@ public struct GoogleCalendarAPI: Sendable {
             enum CodingKeys: String, CodingKey { case email, displayName, responseStatus, isSelf = "self" }
         }
         public var id: String?
+        /// The id the event has in every calendar it is in; an invitation in the mail carries the same one.
+        public var iCalUID: String?
         public var status: String?
         public var summary: String?
         public var description: String?
@@ -96,6 +98,19 @@ public struct GoogleCalendarAPI: Sendable {
     public func patch(calendarId: String, eventId: String, _ event: CalendarEvent) async throws -> Event {
         try await session.json(Event.self, url("calendars/\(Self.escape(calendarId))/events/\(Self.escape(eventId))", [("sendUpdates", "all")]),
                                method: "PATCH", body: try JSONSerialization.data(withJSONObject: Self.body(event)))
+    }
+
+    /// Answers an invitation for the owner: "accepted", "tentative" or "declined". Google tells the organizer.
+    /// The attendees go back as they came, with only the owner's answer changed.
+    public func respond(calendarId: String, eventId: String, response: String) async throws {
+        let path = "calendars/\(Self.escape(calendarId))/events/\(Self.escape(eventId))"
+        let raw: Data = try await session.data("GET", url(path))
+        let current = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
+        guard var attendees = current?["attendees"] as? [[String: Any]], let me = attendees.firstIndex(where: { $0["self"] as? Bool == true }) else {
+            throw GoogleError.badResponse("V události nejsi mezi pozvanými.")
+        }
+        attendees[me]["responseStatus"] = response
+        _ = try await session.data("PATCH", url(path, [("sendUpdates", "all")]), body: try JSONSerialization.data(withJSONObject: ["attendees": attendees]))
     }
 
     /// Deletes an event; one already gone counts as deleted.
@@ -151,8 +166,8 @@ public struct GoogleCalendarAPI: Sendable {
 }
 
 public enum GoogleEventMapper {
-    /// A Google event as the app stores it, or nil for what the week view leaves out:
-    /// cancelled events and invitations the owner declined.
+    /// A Google event as the app stores it, or nil for a cancelled one. An invitation the owner declined is kept
+    /// with that answer, so its mail can show it; the store leaves it out of the calendar.
     public static func event(_ g: GoogleCalendarAPI.Event, calendarId: String, accountId: Int64) -> CalendarEvent? {
         guard g.status != "cancelled", let id = g.id else { return nil }
         // Whole-day entries (birthdays, a working location, a day off) come with a date instead of a dateTime.
@@ -161,7 +176,6 @@ public enum GoogleEventMapper {
               let end = allDay ? GoogleCalendarAPI.parseDay(g.end?.date) : GoogleCalendarAPI.parse(g.end?.dateTime) else { return nil }
         let kind = kind(g)
         let me = g.attendees?.first { $0.isSelf == true }
-        if me?.responseStatus == "declined" { return nil }
         let attendees = (g.attendees ?? []).filter { $0.isSelf != true }.map { p in
             Attendee(name: p.displayName ?? p.email ?? "", email: p.email ?? "",
                      response: p.responseStatus == "accepted" ? "accepted" : p.responseStatus == "declined" ? "declined" : "pending")
@@ -179,7 +193,7 @@ public enum GoogleEventMapper {
                              location: g.location ?? place ?? "", notes: g.description.map(HTMLText.plain) ?? "",
                              video: g.hangoutLink == nil ? "" : "meet", videoURL: g.hangoutLink,
                              status: me?.responseStatus == "needsAction" ? "tentative" : "confirmed", attendees: attendees,
-                             kind: kind, allDay: allDay)
+                             kind: kind, allDay: allDay, icalUID: g.iCalUID, myResponse: me?.responseStatus ?? "")
     }
 
     static func kind(_ g: GoogleCalendarAPI.Event) -> CalendarEvent.Kind {

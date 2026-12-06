@@ -66,8 +66,8 @@ public final class Store: Sendable {
                 """)
             let insertMessage = try db.cachedStatement(sql: """
                 INSERT INTO message(accountId, threadId, providerId, messageIdHeader, date, fromName, fromAddr,
-                                    recipients, subject, snippet, flags, size, unsubscribe, scanned)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \(Self.scanVersion))
+                                    recipients, subject, snippet, flags, size, unsubscribe, invite, scanned)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \(Self.scanVersion))
                 ON CONFLICT(accountId, providerId) DO NOTHING
                 RETURNING id
                 """)
@@ -88,7 +88,7 @@ public final class Store: Sendable {
                 let recipients = m.recipients.joined(separator: ", ")
                 let newId = try Int64.fetchOne(insertMessage, arguments: [
                     m.accountId, threadId, m.providerId, m.messageIdHeader, m.date, m.fromName, m.fromAddr,
-                    recipients, m.subject, m.snippet, m.flags.rawValue, m.size, m.unsubscribe?.json,
+                    recipients, m.subject, m.snippet, m.flags.rawValue, m.size, m.unsubscribe?.json, m.invite?.json,
                 ])
                 touched[threadId] = (touched[threadId] ?? false) || m.inInbox
                 if let hint = m.hint, !m.flags.contains(.sent) { hinted[threadId] = hint }
@@ -295,15 +295,17 @@ public final class Store: Sendable {
 
     /// Version of what is read from a message beyond its text (`message.scanned`). Raise it when more is read,
     /// and older mail is read again when its conversation is opened.
-    public static let scanVersion = 1
+    public static let scanVersion = 2
 
     /// Messages of the conversation worth reading again from the provider: stored before the current
-    /// `scanVersion` and likely to hold something, which is the newest message from the other side.
+    /// `scanVersion` and likely to hold something. That is the newest message from the other side (mailing-list
+    /// headers) and the ones with an attachment (an invitation comes with one).
     public func messagesToScan(inThread threadId: Int64) throws -> [String] {
         try db.read {
             try String.fetchAll($0, sql: """
-                SELECT providerId FROM message WHERE threadId = ? AND flags & 8 = 0 AND scanned < \(Self.scanVersion)
-                ORDER BY date DESC LIMIT 1
+                SELECT providerId FROM message m WHERE threadId = ? AND flags & 8 = 0 AND scanned < \(Self.scanVersion)
+                  AND (flags & 16 != 0 OR date = (SELECT MAX(date) FROM message WHERE threadId = m.threadId AND flags & 8 = 0))
+                ORDER BY date DESC LIMIT 3
                 """, arguments: [threadId])
         }
     }
@@ -312,8 +314,8 @@ public final class Store: Sendable {
     public func saveScan(_ batch: [IncomingMessage]) throws {
         try db.write { db in
             for m in batch {
-                try db.execute(sql: "UPDATE message SET unsubscribe = ?, scanned = \(Self.scanVersion) WHERE accountId = ? AND providerId = ?",
-                               arguments: [m.unsubscribe?.json, m.accountId, m.providerId])
+                try db.execute(sql: "UPDATE message SET unsubscribe = ?, invite = ?, scanned = \(Self.scanVersion) WHERE accountId = ? AND providerId = ?",
+                               arguments: [m.unsubscribe?.json, m.invite?.json, m.accountId, m.providerId])
             }
         }
     }
@@ -346,6 +348,36 @@ public final class Store: Sendable {
                   AND EXISTS(SELECT 1 FROM message m WHERE m.threadId = t.id AND m.fromAddr = ? COLLATE NOCASE AND m.flags & 8 = 0)
                 ORDER BY t.lastDate DESC
                 """, arguments: [address])
+        }
+    }
+
+    // MARK: Invitations
+
+    /// The newest invitation in the conversation: a later update or cancellation replaces what came before.
+    public func invite(forThread threadId: Int64) throws -> Invite? {
+        try db.read {
+            Invite(json: try String.fetchOne($0, sql: "SELECT invite FROM message WHERE threadId = ? AND invite IS NOT NULL ORDER BY date DESC LIMIT 1",
+                                             arguments: [threadId]))
+        }
+    }
+
+    /// The account's event an invitation is about. Google names its own events "<event id>@google.com",
+    /// which finds events mirrored before their shared id was stored.
+    public func event(icalUID uid: String, accountId: Int64) throws -> CalendarEvent? {
+        try db.read { db in
+            let own = uid.hasSuffix("@google.com") ? String(uid.dropLast("@google.com".count)) : "\u{0}"
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT * FROM event WHERE deleted = 0 AND accountId = ? AND (icalUID = ? OR providerId LIKE '%|' || ?) ORDER BY start LIMIT 1
+                """, arguments: [accountId, uid, own])
+            return try Self.events(rows, db).first
+        }
+    }
+
+    /// Records the owner's answer to an invitation; the provider is told separately.
+    public func setMyResponse(_ eventId: Int64, _ response: String) throws {
+        try db.write {
+            try $0.execute(sql: "UPDATE event SET myResponse = ?, status = ? WHERE id = ?",
+                           arguments: [response, response == "needsAction" ? "tentative" : "confirmed", eventId])
         }
     }
 
@@ -602,10 +634,10 @@ public final class Store: Sendable {
                 """)
             let eventIds = try Int64.fetchAll(db, sql: """
                 SELECT * FROM (SELECT e.id FROM event e JOIN event_attendee a ON a.eventId = e.id
-                               WHERE a.email = ? COLLATE NOCASE AND e.deleted = 0 AND e.end >= ? ORDER BY e.start LIMIT 3)
+                               WHERE a.email = ? COLLATE NOCASE AND e.deleted = 0 AND e.myResponse != 'declined' AND e.end >= ? ORDER BY e.start LIMIT 3)
                 UNION ALL
                 SELECT * FROM (SELECT e.id FROM event e JOIN event_attendee a ON a.eventId = e.id
-                               WHERE a.email = ? COLLATE NOCASE AND e.deleted = 0 AND e.end < ? ORDER BY e.start DESC LIMIT 1)
+                               WHERE a.email = ? COLLATE NOCASE AND e.deleted = 0 AND e.myResponse != 'declined' AND e.end < ? ORDER BY e.start DESC LIMIT 1)
                 """, arguments: [address, now, address, now])
             let note = try ContactNote.fetchOne(db, key: address.lowercased())
             let accounts = ((head["accounts"] as String?) ?? "").split(separator: ",").compactMap { Int64($0) }
@@ -720,18 +752,18 @@ public final class Store: Sendable {
         try db.write { db in
             var e = event
             let args: StatementArguments = [e.accountId, e.providerId, e.title, e.start, e.end, e.location, e.latitude, e.longitude,
-                                            e.notes, e.video, e.videoURL, e.status, e.threadId, e.kind.rawValue, e.allDay]
+                                            e.notes, e.video, e.videoURL, e.status, e.threadId, e.kind.rawValue, e.allDay, e.icalUID, e.myResponse]
             if let id = e.id {
                 try db.execute(sql: """
                     UPDATE event SET accountId = ?, providerId = ?, title = ?, start = ?, end = ?, location = ?, latitude = ?, longitude = ?,
-                                     notes = ?, video = ?, videoURL = ?, status = ?, threadId = ?, kind = ?, allDay = ?, dirty = 1 WHERE id = ?
+                                     notes = ?, video = ?, videoURL = ?, status = ?, threadId = ?, kind = ?, allDay = ?, icalUID = ?, myResponse = ?, dirty = 1 WHERE id = ?
                     """, arguments: args + [id])
                 try db.execute(sql: "DELETE FROM event_attendee WHERE eventId = ?", arguments: [id])
             } else {
                 try db.execute(sql: """
                     INSERT INTO event(accountId, providerId, title, start, end, location, latitude, longitude, notes, video, videoURL, status, threadId,
-                                      kind, allDay)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      kind, allDay, icalUID, myResponse)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, arguments: args)
                 e.id = db.lastInsertedRowID
             }
@@ -755,7 +787,7 @@ public final class Store: Sendable {
     public func events(from: Int64, to: Int64, accountId: Int64? = nil) throws -> [CalendarEvent] {
         try db.read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT * FROM event WHERE deleted = 0 AND start < ? AND end > ? \(accountId == nil ? "" : "AND accountId = ?")
+                SELECT * FROM event WHERE deleted = 0 AND myResponse != 'declined' AND start < ? AND end > ? \(accountId == nil ? "" : "AND accountId = ?")
                 ORDER BY start, id
                 """, arguments: StatementArguments([to, from] + (accountId.map { [$0] } ?? [])))
             return try Self.events(rows, db)
@@ -778,7 +810,8 @@ public final class Store: Sendable {
                 return CalendarEvent(id: id, accountId: r["accountId"], providerId: r["providerId"], title: r["title"], start: r["start"], end: r["end"],
                                      location: r["location"], latitude: r["latitude"], longitude: r["longitude"], notes: r["notes"],
                                      video: r["video"], videoURL: r["videoURL"], status: r["status"], attendees: attendees, threadId: r["threadId"],
-                                     kind: CalendarEvent.Kind(rawValue: r["kind"]) ?? .event, allDay: r["allDay"])
+                                     kind: CalendarEvent.Kind(rawValue: r["kind"]) ?? .event, allDay: r["allDay"],
+                                     icalUID: r["icalUID"], myResponse: r["myResponse"])
             }
     }
 

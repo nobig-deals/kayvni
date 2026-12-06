@@ -101,16 +101,48 @@ public struct IncomingMessage: Sendable {
     public var hint: MailCategory?
     /// How to leave the mailing list the message came from, when its headers say.
     public var unsubscribe: Unsubscribe?
+    /// The invitation the message carries.
+    public var invite: Invite?
 
     public init(accountId: Int64, providerId: String, providerThreadId: String, messageIdHeader: String? = nil,
                 date: Int64, fromName: String, fromAddr: String, recipients: [String] = [], subject: String,
                 snippet: String, bodyText: String, bodyHTML: Data? = nil, flags: MessageFlags = [],
-                size: Int = 0, inInbox: Bool = true, hint: MailCategory? = nil, unsubscribe: Unsubscribe? = nil) {
+                size: Int = 0, inInbox: Bool = true, hint: MailCategory? = nil, unsubscribe: Unsubscribe? = nil, invite: Invite? = nil) {
         self.accountId = accountId; self.providerId = providerId; self.providerThreadId = providerThreadId
         self.messageIdHeader = messageIdHeader; self.date = date; self.fromName = fromName; self.fromAddr = fromAddr
         self.recipients = recipients; self.subject = subject; self.snippet = snippet; self.bodyText = bodyText
         self.bodyHTML = bodyHTML; self.flags = flags; self.size = size; self.inInbox = inInbox; self.hint = hint
-        self.unsubscribe = unsubscribe
+        self.unsubscribe = unsubscribe; self.invite = invite
+    }
+}
+
+/// An invitation to an event, or its cancellation, as the message's calendar part states it.
+public struct Invite: Codable, Sendable, Hashable {
+    /// The event's id, the same in every calendar the event is in.
+    public var uid: String
+    /// "REQUEST" for an invitation or its update, "CANCEL" for a cancelled event.
+    public var method: String
+    public var title: String
+    public var start: Int64
+    public var end: Int64
+    public var allDay: Bool
+    public var location: String
+    public var organizerName: String
+    public var organizerEmail: String
+    /// How many people are invited, the owner among them.
+    public var attendees: Int
+
+    public init(uid: String, method: String = "REQUEST", title: String, start: Int64, end: Int64, allDay: Bool = false, location: String = "",
+                organizerName: String = "", organizerEmail: String = "", attendees: Int = 0) {
+        self.uid = uid; self.method = method; self.title = title; self.start = start; self.end = end; self.allDay = allDay
+        self.location = location; self.organizerName = organizerName; self.organizerEmail = organizerEmail; self.attendees = attendees
+    }
+
+    public var isCancelled: Bool { method == "CANCEL" }
+    var json: String? { (try? JSONEncoder().encode(self)).flatMap { String(data: $0, encoding: .utf8) } }
+    init?(json: String?) {
+        guard let json, let value = try? JSONDecoder().decode(Invite.self, from: Data(json.utf8)) else { return nil }
+        self = value
     }
 }
 
@@ -465,6 +497,11 @@ public struct CalendarEvent: Codable, Sendable, Identifiable, Hashable {
     public var kind: Kind
     /// A whole-day entry: `start` and `end` are local midnights, `end` exclusive.
     public var allDay: Bool
+    /// The event's id shared by every calendar it is in; an invitation in the mail carries the same one.
+    public var icalUID: String?
+    /// The owner's answer to the invitation: "" when not invited, else "needsAction", "accepted", "tentative" or "declined".
+    /// A declined event stays stored, so its invitation can show the answer, and is left out of the calendar.
+    public var myResponse: String
 
     /// Google Calendar's `eventType`, with the working location split by where the owner works.
     public enum Kind: String, Codable, Sendable, Hashable {
@@ -478,7 +515,8 @@ public struct CalendarEvent: Codable, Sendable, Identifiable, Hashable {
     public init(id: Int64? = nil, accountId: Int64, providerId: String? = nil, title: String, start: Int64, end: Int64, location: String = "",
                 latitude: Double? = nil, longitude: Double? = nil, notes: String = "", video: String = "",
                 videoURL: String? = nil, status: String = "confirmed", attendees: [Attendee] = [], threadId: Int64? = nil,
-                kind: Kind = .event, allDay: Bool = false) {
+                kind: Kind = .event, allDay: Bool = false, icalUID: String? = nil, myResponse: String = "") {
+        self.icalUID = icalUID; self.myResponse = myResponse
         self.id = id; self.accountId = accountId; self.providerId = providerId; self.title = title; self.start = start; self.end = end
         self.location = location; self.latitude = latitude; self.longitude = longitude; self.notes = notes
         self.video = video; self.videoURL = videoURL; self.status = status; self.attendees = attendees; self.threadId = threadId

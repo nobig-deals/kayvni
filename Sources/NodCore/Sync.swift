@@ -55,18 +55,19 @@ extension Store {
                 let existing = try Row.fetchOne(db, sql: "SELECT id, dirty FROM event WHERE accountId = ? AND providerId = ?", arguments: [accountId, pid])
                 if let existing, (existing["dirty"] as Int) == 1 { continue }
                 let args: StatementArguments = [accountId, pid, e.title, e.start, e.end, e.location, e.notes, e.video, e.videoURL, e.status,
-                                                e.kind.rawValue, e.allDay]
+                                                e.kind.rawValue, e.allDay, e.icalUID, e.myResponse]
                 if let existing {
                     let id: Int64 = existing["id"]
                     try db.execute(sql: """
                         UPDATE event SET accountId = ?, providerId = ?, title = ?, start = ?, end = ?, location = ?, notes = ?, video = ?,
-                                         videoURL = ?, status = ?, kind = ?, allDay = ?, dirty = 0, deleted = 0 WHERE id = ?
+                                         videoURL = ?, status = ?, kind = ?, allDay = ?, icalUID = ?, myResponse = ?, dirty = 0, deleted = 0 WHERE id = ?
                         """, arguments: args + [id])
                     e.id = id
                 } else {
                     try db.execute(sql: """
-                        INSERT INTO event(accountId, providerId, title, start, end, location, notes, video, videoURL, status, kind, allDay, dirty)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        INSERT INTO event(accountId, providerId, title, start, end, location, notes, video, videoURL, status, kind, allDay,
+                                          icalUID, myResponse, dirty)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                         """, arguments: args)
                     e.id = db.lastInsertedRowID
                 }

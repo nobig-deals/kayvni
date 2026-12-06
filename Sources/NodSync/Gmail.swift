@@ -32,11 +32,25 @@ public struct GmailAPI: Sendable {
         return ((page.messages ?? []).map(\.id), page.nextPageToken)
     }
 
-    /// The full message, or nil when it no longer exists.
+    /// The full message, or nil when it no longer exists. An invitation's calendar part, which Gmail hands over
+    /// as an attachment, is fetched and put in its place, so the message reads the same as one that has it inline.
     public func message(_ id: String) async throws -> GmailMessage? {
         await session.spend(60)
-        do { return try await session.json(GmailMessage.self, url("messages/\(id)", [("format", "full")])) }
+        do {
+            var message = try await session.json(GmailMessage.self, url("messages/\(id)", [("format", "full")]))
+            if let attachment = message.payload?.missingCalendar, let data = try? await self.attachment(messageId: id, attachment) {
+                message.payload?.fillCalendar(data)
+            }
+            return message
+        }
         catch GoogleError.http(let status, _) where status == 404 { return nil }
+    }
+
+    /// An attachment's content, base64url as Gmail sends it.
+    func attachment(messageId: String, _ attachmentId: String) async throws -> String {
+        struct Attachment: Decodable { var data: String }
+        await session.spend(5)
+        return try await session.json(Attachment.self, url("messages/\(messageId)/attachments/\(attachmentId)")).data
     }
 
     public struct HistoryPage: Decodable, Sendable {
@@ -112,6 +126,32 @@ public struct GmailMessage: Decodable, Sendable {
         public var headers: [Header]?
         public var body: Body?
         public var parts: [Part]?
+
+        var isCalendar: Bool { ["text/calendar", "application/ics"].contains((mimeType ?? "").lowercased()) }
+
+        /// The attachment id of the first calendar part, when no calendar part came with its content.
+        var missingCalendar: String? {
+            var found: String?
+            func look(_ part: Part) -> Bool {   // true: a calendar part with content exists, nothing is missing
+                if part.isCalendar {
+                    if part.body?.data != nil { return true }
+                    if found == nil { found = part.body?.attachmentId }
+                }
+                return part.parts?.contains(where: look) ?? false
+            }
+            return look(self) ? nil : found
+        }
+
+        /// Puts the fetched content into the first calendar part that lacks it.
+        @discardableResult
+        mutating func fillCalendar(_ data: String) -> Bool {
+            if isCalendar, body?.data == nil, body?.attachmentId != nil { body?.data = data; return true }
+            guard var children = parts else { return false }
+            for i in children.indices {
+                if children[i].fillCalendar(data) { parts = children; return true }
+            }
+            return false
+        }
     }
     public var id: String
     public var threadId: String
@@ -153,13 +193,16 @@ public enum GmailMapper {
             subject: MIMEWords.decode(m.header("Subject") ?? ""),
             snippet: HTMLText.entities(m.snippet ?? ""), bodyText: text,
             bodyHTML: content.html.map { Data($0.utf8) }, flags: flags, size: m.sizeEstimate ?? 0,
-            inInbox: labels.contains("INBOX"), hint: hint, unsubscribe: unsubscribe)
+            inInbox: labels.contains("INBOX"), hint: hint, unsubscribe: unsubscribe,
+            invite: flags.contains(.sent) ? nil : content.calendar.flatMap { ICS.invite($0) })
     }
 
     /// The readable parts of a MIME tree: first plain text, first HTML, and whether files are attached.
     struct Content {
         var plain: String?
         var html: String?
+        /// The first text/calendar part: what an invitation is made of.
+        var calendar: String?
         var hasAttachment = false
 
         init() {}
@@ -167,6 +210,10 @@ public enum GmailMapper {
 
         private mutating func walk(_ part: GmailMessage.Part) {
             let type = (part.mimeType ?? "").lowercased()
+            // An invitation's calendar part is read whether it sits inline or as a small attached file.
+            if part.isCalendar, calendar == nil, let data = part.body?.data.flatMap(Base64URL.decode) {
+                calendar = Self.string(data, charset: Self.charset(part.headers?.first { $0.name.lowercased() == "content-type" }?.value))
+            }
             if let name = part.filename, !name.isEmpty { hasAttachment = true; return }
             if let children = part.parts, !children.isEmpty { children.forEach { walk($0) }; return }
             guard let data = part.body?.data.flatMap(Base64URL.decode) else { return }

@@ -239,6 +239,13 @@ final class GoogleService {
         }
     }
 
+    /// Tells Google the owner's answer to an invitation; Google tells the organizer.
+    func respond(_ event: CalendarEvent, _ response: String) async throws {
+        guard let account = googleAccounts.first(where: { $0.id == event.accountId }), let session = session(for: account),
+              let remote = event.providerId.flatMap(GoogleEventMapper.split) else { throw GoogleError.auth("Událost není v Google kalendáři.") }
+        try await GoogleCalendarAPI(session: session).respond(calendarId: remote.calendarId, eventId: remote.eventId, response: response)
+    }
+
     // MARK: Mail actions
 
     /// Conversations being read again right now, so one is not asked for twice.

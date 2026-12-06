@@ -228,6 +228,28 @@ enum Demo {
                                               proposal: i.proposal, topic: i.topic, category: i.category, tone: tones[i.key], model: "ukázka", promptVersion: 0, inputHash: "demo"))
             if i.category == .spam || i.category == .newsletter { try store.setCategory(row.id, i.category, byUser: false) }
         }
+        // An invitation with its event, to show answering one from the mail.
+        // Tomorrow at ten, so it can always still be answered.
+        let handover = Int64(iso.startOfDay(for: Date()).timeIntervalSince1970) + 86_400 + 600 * 60
+        let handoverId = "predani-podkladu@stavby-hruska.example"
+        try store.saveEvent(CalendarEvent(accountId: studio, title: "Předání podkladů ke konfigurátoru", start: handover, end: handover + 2_700,
+                                          location: "Stavby Hruška, Brno", status: "tentative",
+                                          attendees: [Attendee(name: "Jana Malá", email: "jana.mala@stavby-hruska.example", response: "accepted"),
+                                                      Attendee(name: "Petr Hruška", email: "petr.hruska@stavby-hruska.example")],
+                                          icalUID: handoverId, myResponse: "needsAction"))
+        try store.ingest([IncomingMessage(
+            accountId: studio, providerId: "demo-pozvanka", providerThreadId: "demo-pozvanka", date: now - 50 * minute,
+            fromName: "Jana Malá", fromAddr: "jana.mala@stavby-hruska.example", subject: "Pozvánka: Předání podkladů ke konfigurátoru",
+            snippet: "Posílám pozvánku na předání podkladů ke konfigurátoru.",
+            bodyText: "Dobrý den,\n\nposílám pozvánku na předání podkladů ke konfigurátoru. Sejdeme se u nás v Brně, zabere to tři čtvrtě hodiny.\n\nJana Malá",
+            flags: [.unread],
+            invite: Invite(uid: handoverId, title: "Předání podkladů ke konfigurátoru", start: handover, end: handover + 2_700, location: "Stavby Hruška, Brno",
+                           organizerName: "Jana Malá", organizerEmail: "jana.mala@stavby-hruska.example", attendees: 3))])
+        if let row = try store.threads(limit: 50).first(where: { $0.subject.hasPrefix("Pozvánka: Předání") }) {
+            try store.saveTriage(TriageRecord(threadId: row.id, state: .me, chip: "pozvánka", gist: "Jana zve zítra v 10:00 na předání podkladů v Brně",
+                                              points: ["Předání zabere tři čtvrtě hodiny.", "Pozvaný je i Petr Hruška."], proposal: nil, topic: nil,
+                                              category: .normal, tone: .neutral, model: "ukázka", promptVersion: 0, inputHash: "demo"))
+        }
         for n in [
             ("radka@lipa-a-syn.example", "Radka Lípová vede rodinný e-shop Lípa & syn, který pro ni stavíš. Řešíte spuštění nového e-shopu do 15. února.",
              ["Slíbil jsi jí harmonogram do pátku 20. 11.", "Ona slíbila fotky produktů do 20. 11., zatím nepřišly.", "Rozhoduje o rozpočtu."],

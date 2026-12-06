@@ -348,3 +348,85 @@ func gmailMessage(id: String, thread: String, labels: [String], from: String = "
     #expect(mail?.to == "leave@news.example.com" && mail?.subject == "unsubscribe me" && mail?.body == "unsubscribe")
     #expect(ListUnsubscribe.mail("https://news.example.com") == nil)
 }
+
+@Test func anInvitationIsReadFromItsCalendarPart() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Europe/Prague")!
+    let ics = """
+    BEGIN:VCALENDAR\r
+    METHOD:REQUEST\r
+    BEGIN:VTIMEZONE\r
+    TZID:Europe/Prague\r
+    END:VTIMEZONE\r
+    BEGIN:VEVENT\r
+    UID:abc123@google.com\r
+    DTSTART;TZID=Europe/Prague:20261207T140000\r
+    DTEND;TZID=Europe/Prague:20261207T150000\r
+    SUMMARY:Kick-off\\, první schůzka s tý\r
+     mem\r
+    LOCATION:Zasedačka 2\r
+    ORGANIZER;CN="Lípová, Radka":mailto:Radka@Example.com\r
+    ATTENDEE;CN=Tomáš Beran;PARTSTAT=NEEDS-ACTION:mailto:tomas@example.com\r
+    ATTENDEE;PARTSTAT=ACCEPTED:mailto:radka@example.com\r
+    END:VEVENT\r
+    END:VCALENDAR\r
+    """.replacingOccurrences(of: "\n    ", with: "\n")
+    let invite = try #require(ICS.invite(ics, calendar: calendar))
+    let two = Int64(calendar.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 14))!.timeIntervalSince1970)
+    #expect(invite == Invite(uid: "abc123@google.com", title: "Kick-off, první schůzka s týmem", start: two, end: two + 3_600, location: "Zasedačka 2",
+                             organizerName: "Lípová, Radka", organizerEmail: "radka@example.com", attendees: 2))
+
+    // UTC times, Outlook's zone names, whole days, and a cancellation.
+    func event(_ lines: String, method: String = "REQUEST") -> Invite? {
+        ICS.invite("BEGIN:VCALENDAR\nMETHOD:\(method)\nBEGIN:VEVENT\nUID:u1\n\(lines)\nEND:VEVENT\nEND:VCALENDAR", calendar: calendar)
+    }
+    #expect(event("DTSTART:20261207T130000Z\nDTEND:20261207T140000Z")?.start == two)
+    #expect(event("DTSTART;TZID=\"Central Europe Standard Time\":20261207T140000")?.end == two + 3_600)
+    let day = try #require(event("DTSTART;VALUE=DATE:20261207"))
+    #expect(day.allDay && day.end == day.start + 86_400)
+    #expect(event("DTSTART:20261207T130000Z", method: "CANCEL")?.isCancelled == true)
+    // A reply to the owner's own invitation, or a calendar someone published, is not an invitation.
+    #expect(event("DTSTART:20261207T130000Z", method: "REPLY") == nil)
+    #expect(ICS.invite("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\nDTSTART:20261207T130000Z\nEND:VEVENT\nEND:VCALENDAR") == nil)
+}
+
+@Test func answeringAnInvitationChangesOnlyTheOwnersAnswer() async throws {
+    let event = #"{"id":"e1","attendees":[{"email":"m@example.com","self":true,"responseStatus":"needsAction"},{"email":"radka@example.com","organizer":true,"responseStatus":"accepted"}]}"#
+    let http = FakeHTTP { r in
+        if r.url!.host() == "oauth2.googleapis.com" { return (200, tokenOK) }
+        return r.url!.path().hasSuffix("/events/e1") ? (200, event) : (404, "{}")
+    }
+    try await GoogleCalendarAPI(session: session(http)).respond(calendarId: "m@example.com", eventId: "e1", response: "accepted")
+    let patch = try #require(http.requests.first { $0.httpMethod == "PATCH" })
+    #expect(patch.url!.query()?.contains("sendUpdates=all") == true)
+    let body = try #require(patch.httpBody)
+    let sent = try #require(try JSONSerialization.jsonObject(with: body) as? [String: [[String: Any]]])
+    let attendees = try #require(sent["attendees"])
+    #expect(attendees.count == 2)
+    #expect(attendees.first { $0["self"] as? Bool == true }?["responseStatus"] as? String == "accepted")
+    #expect(attendees.first { $0["email"] as? String == "radka@example.com" }?["organizer"] as? Bool == true)
+}
+
+@Test func anInvitationSentAsAnAttachmentIsFetchedWithItsMessage() async throws {
+    let ics = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:abc@google.com\nDTSTART:20261207T130000Z\nDTEND:20261207T140000Z\nSUMMARY:Kick-off\nEND:VEVENT\nEND:VCALENDAR"
+    let encoded = Data(ics.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+    let message = """
+    {"id":"m1","threadId":"t1","labelIds":["INBOX"],"internalDate":"1796550000000","payload":{"mimeType":"multipart/mixed",
+     "headers":[{"name":"From","value":"Radka <radka@example.com>"},{"name":"Subject","value":"Pozvánka: Kick-off"}],
+     "parts":[{"mimeType":"multipart/alternative","parts":[
+        {"mimeType":"text/plain","body":{"size":4,"data":"QWhvag"}},
+        {"mimeType":"text/calendar","filename":"invite.ics","body":{"size":120,"attachmentId":"att1"}}]},
+      {"mimeType":"application/ics","filename":"invite.ics","body":{"size":120,"attachmentId":"att2"}}]}}
+    """
+    let http = FakeHTTP { r in
+        if r.url!.host() == "oauth2.googleapis.com" { return (200, tokenOK) }
+        if r.url!.path().hasSuffix("/messages/m1/attachments/att1") { return (200, #"{"size":120,"data":"\#(encoded)"}"#) }
+        return r.url!.path().hasSuffix("/messages/m1") ? (200, message) : (404, "{}")
+    }
+    let fetched = try #require(try await GmailAPI(session: session(http)).message("m1"))
+    let incoming = try #require(GmailMapper.incoming(fetched, accountId: 1, ownAddress: "m@example.com"))
+    #expect(incoming.invite?.uid == "abc@google.com" && incoming.invite?.title == "Kick-off")
+    #expect(incoming.bodyText == "Ahoj" && incoming.flags.contains(.attachment))
+    // One attachment is asked for, not both copies of the invitation.
+    #expect(http.requests.filter { $0.url!.path().contains("/attachments/") }.count == 1)
+}

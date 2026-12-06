@@ -543,3 +543,27 @@ private func makeStore() throws -> (Store, Int64) {
     #expect(try store.unsubscribeOffer(forThread: list)?.how.url == "https://lipa-a-syn.example/u/1")
     #expect(try store.messagesToScan(inThread: list).isEmpty)
 }
+
+@Test func anInvitationFindsItsEventAndKeepsTheAnswer() throws {
+    let (store, a) = try makeStore()
+    var first = msg(a, "m1", thread: "t1", date: 100)
+    first.invite = Invite(uid: "abc@google.com", title: "Kick-off", start: 5_000, end: 8_600, attendees: 3)
+    var moved = msg(a, "m2", thread: "t1", date: 200)
+    moved.invite = Invite(uid: "abc@google.com", title: "Kick-off", start: 9_000, end: 12_600, attendees: 3)
+    try store.ingest([first, moved])
+    let thread = try #require(try store.threads().first)
+    // A later update replaces the invitation before it.
+    #expect(try store.invite(forThread: thread.id)?.start == 9_000)
+
+    // The event is found by the shared id, and, for an event mirrored before that id was stored, by Google's own id.
+    let event = try store.saveEvent(CalendarEvent(accountId: a, providerId: "primary|abc", title: "Kick-off", start: 9_000, end: 12_600, myResponse: "needsAction"))
+    #expect(try store.event(icalUID: "abc@google.com", accountId: a)?.id == event.id)
+    let other = try store.saveEvent(CalendarEvent(accountId: a, providerId: "primary|x1", title: "Porada", start: 9_000, end: 10_000, icalUID: "outlook-77"))
+    #expect(try store.event(icalUID: "outlook-77", accountId: a)?.id == other.id)
+    #expect(try store.event(icalUID: "nobody", accountId: a) == nil)
+
+    // A declined event leaves the calendar but its invitation still finds it.
+    try store.setMyResponse(event.id!, "declined")
+    #expect(try store.events(from: 0, to: 20_000).map(\.title) == ["Porada"])
+    #expect(try store.event(icalUID: "abc@google.com", accountId: a)?.myResponse == "declined")
+}

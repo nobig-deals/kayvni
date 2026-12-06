@@ -64,6 +64,8 @@ struct Detail {
     var reminderDue: Int64?
     /// The way out of the mailing list the conversation came from.
     var unsubscribe: UnsubscribeOffer?
+    /// The invitation the conversation carries.
+    var invite: InviteCard?
 }
 
 /// The last change, kept so it can be taken back.
@@ -349,6 +351,7 @@ final class AppModel {
                         addedEvents: (try? store.events(forThread: id)) ?? [], reminderDue: try? store.replyReminder(threadId: id))
         // Spam is never offered a way out: answering it tells its sender that the address is read.
         if row.category != .spam, !row.trashed { detail?.unsubscribe = try? store.unsubscribeOffer(forThread: id) }
+        detail?.invite = inviteCard(forThread: id, accountId: row.accountId)
         scanIfNeeded(id)
     }
 
