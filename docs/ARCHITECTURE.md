@@ -48,7 +48,9 @@ Další účet Google se přidává jen čtyřmi kroky přístupu a přihlášen
 
 **Tabulka zpráv.** Křížek v liště nebo Esc zavře konverzaci (`AppModel.detailClosed`) a seznam se roztáhne přes celou šířku, řádek na konverzaci (`ThreadTableRow`). Klik nebo Enter konverzaci zase otevře, šipky jen posouvají označený řádek a nic neoznačují jako přečtené. Najetí myší nabídne archivaci, smazání a přečtení.
 
-**Odkazy.** Tělo zprávy je prostý text; `Links.attributed` v něm najde webové a e-mailové adresy a udělá z nich odkazy. E-mailová adresa otevře novou zprávu v aplikaci.
+**Tělo zprávy.** Zprávu, která přišla jako HTML, kreslí WebKit tak, jak ji odesílatel sestavil (`MessageBody`, `MailWebView`). Skripty zprávy se nespouštějí, cookies a mezipaměť žijí jen do ukončení aplikace a ve view se načte jen zpráva sama: klik na odkaz otevře prohlížeč, e-mailová adresa novou zprávu v aplikaci, rámce, formuláře a přesměrování nevedou nikam. Obrázky ze sítě se načítají; obrázky vložené přímo ve zprávě (`cid:`) se nestahují a jsou skryté. View je vysoké jako jeho stránka (výšku hlásí vložený skript přes `ResizeObserver`), takže se posouvá celá konverzace; zpráva širší než panel se zmenší na jeho šířku. `HTMLText.document` dá každé zprávě stejný doctype. HTML se čte z databáze až při kreslení (`Store.messageHTML`). U dlouhé konverzace se takhle kreslí jen osm nejnovějších zpráv, starší zůstávají textem, protože každá HTML zpráva má vlastní webový proces. Zpráva bez HTML je prostý text; `Links.attributed` v něm najde webové a e-mailové adresy a udělá z nich odkazy.
+
+Snímek okna (`-snapshot`) obsah WebKitu nezachytí, proto `Snapshot` přes prázdná místa dokreslí vlastní snímky jednotlivých web view.
 
 Karta návrhu má vedle hlavního kroku i „Archivovat“ (kromě návrhů, které samy archivují): konverzace odejde z Doručené bez odpovědi. Klik do mřížky kalendáře, kterým se zavírají otevřené detaily události, novou událost nezakládá (`CalendarModel.justClosed`); tu založí jen další klik nebo tažení.
 

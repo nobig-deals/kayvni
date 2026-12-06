@@ -149,6 +149,8 @@ public struct MessageRow: Codable, Sendable, Identifiable, Hashable, FetchableRe
     public var subject: String
     public var flags: Int
     public var text: String?
+    /// The message came as HTML; `Store.messageHTML` reads it when the message is drawn.
+    public var hasHTML: Bool = false
     public var isSent: Bool { MessageFlags(rawValue: flags).contains(.sent) }
 }
 

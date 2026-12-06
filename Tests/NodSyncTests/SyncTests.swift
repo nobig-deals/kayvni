@@ -142,6 +142,10 @@ func gmailMessage(id: String, thread: String, labels: [String], from: String = "
     #expect(GmailMapper.Content.string(Data("Dobrý den, v rámcové smlouvě".utf8), charset: "windows-1250") == "Dobrý den, v rámcové smlouvě")
     #expect(GmailMapper.Content.string("Dobrý den, v rámcové smlouvě".data(using: .windowsCP1250)!, charset: "windows-1250") == "Dobrý den, v rámcové smlouvě")
     #expect(HTMLText.plain("<style>p{}</style><p>Ahoj&nbsp;Radko</p><ul><li>jedna</li></ul>") == "Ahoj Radko\n• jedna")
+    // Drawn as a page, every mail gets the same doctype, whatever it brought.
+    #expect(HTMLText.document("<div>Ahoj</div>") == "<!doctype html><div>Ahoj</div>")
+    #expect(HTMLText.document("\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\n<html><body>Ahoj</body></html>")
+            == "<!doctype html>\n<html><body>Ahoj</body></html>")
     #expect(Address.list(#""Novák, Petr" <p@x.example>, jana@y.example"#) == [#""Novák, Petr" <p@x.example>"#, "jana@y.example"])
 }
 

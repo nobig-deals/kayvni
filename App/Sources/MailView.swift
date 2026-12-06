@@ -383,7 +383,10 @@ struct DetailPane: View {
                         .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.sec)
                         .padding(.top, 28).padding(.bottom, 8)
                     VStack(alignment: .leading, spacing: 10) {
-                        ForEach(detail.messages.reversed()) { MessageCard(message: $0) }
+                        // The newest messages are drawn as their senders laid them out; see `MessageBody.rich`.
+                        ForEach(Array(detail.messages.reversed().enumerated()), id: \.element.id) { index, message in
+                            MessageCard(message: message, rich: index < 8)
+                        }
                     }
                 }
                 .padding(.horizontal, 36).padding(.top, 24).padding(.bottom, 30)
@@ -765,8 +768,8 @@ struct ResizeHandle: View {
 
 /// One message of the conversation, shown in full: who wrote it, to whom, when, and the text.
 struct MessageCard: View {
-    @Environment(AppModel.self) private var model
     let message: MessageRow
+    var rich = true
 
     private var name: String {
         message.isSent ? "Ty" : message.fromName.isEmpty ? message.fromAddr : message.fromName
@@ -793,17 +796,7 @@ struct MessageCard: View {
                     }
                 }
             }
-            Text(Links.attributed(message.text ?? ""))
-                .font(.system(size: 14)).lineSpacing(3.5).foregroundStyle(Color(hex: 0x2C2C2E))
-                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 12)
-                // An e-mail address in the text starts a new message here, not in another mail app.
-                .environment(\.openURL, OpenURLAction { url in
-                    guard url.scheme?.lowercased() == "mailto" else { return .systemAction }
-                    let address = URLComponents(url: url, resolvingAgainstBaseURL: false)?.path ?? ""
-                    model.newMessage(to: address.removingPercentEncoding ?? address)
-                    return .handled
-                })
+            MessageBody(message: message, rich: rich).padding(.top, 12)
         }
         .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 16)
         .frame(maxWidth: .infinity, alignment: .leading)

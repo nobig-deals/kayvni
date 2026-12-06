@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WebKit
 
 /// Debug aid: `-snapshot <path>` saves the main window as PNG (mail first, then the calendar to `<path>-cal.png`),
 /// so a build can be checked without bringing the window to the front.
@@ -31,7 +32,7 @@ enum Snapshot {
             Task {
                 for (n, wait) in [0.8, 2.2, 4.5, 8.5].enumerated() {
                     try? await Task.sleep(for: .seconds(n == 0 ? wait : wait - [0.8, 2.2, 4.5, 8.5][n - 1]))
-                    save(to: "\(path)-\(n + 1).png")
+                    await save(to: "\(path)-\(n + 1).png")
                 }
             }
             return
@@ -44,20 +45,20 @@ enum Snapshot {
             if model.view == .today {
                 for _ in 0..<60 where model.isBriefing { try? await Task.sleep(for: .seconds(1)) }
                 try? await Task.sleep(for: .seconds(0.5))
-                save(to: path + "-today.png")
+                await save(to: path + "-today.png")
                 model.view = .mail
                 try? await Task.sleep(for: .seconds(1.5))
             }
-            save(to: path + ".png")
+            await save(to: path + ".png")
             // The same list as a table, with the conversation closed; the setting is put back afterwards.
             let closed = model.detailClosed
             model.detailClosed = true
             try? await Task.sleep(for: .seconds(1))
-            save(to: path + "-table.png")
+            await save(to: path + "-table.png")
             model.detailClosed = closed
             model.view = .calendar
             try? await Task.sleep(for: .seconds(1.5))
-            save(to: path + "-cal.png")
+            await save(to: path + "-cal.png")
             model.view = .mail
         }
     }
@@ -83,10 +84,24 @@ enum Snapshot {
         }
     }
 
-    private static func save(to path: String) {
+    private static func save(to path: String) async {
         guard let window = NSApp.windows.first(where: { $0.isVisible && $0.frame.width > 600 }), let view = window.contentView,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
         view.cacheDisplay(in: view.bounds, to: rep)
+        // WebKit draws in another process, so `cacheDisplay` leaves HTML messages blank; their own pictures go over the gaps.
+        for web in MailWebView.live.allObjects where web.window === window {
+            // `visibleRect` reaches past the view's own bounds here, so the part on screen is where the two meet.
+            let shown = web.visibleRect.intersection(web.bounds)
+            guard !shown.isEmpty else { continue }
+            let part = WKSnapshotConfiguration()
+            part.rect = shown
+            guard let image = try? await web.takeSnapshot(configuration: part), let context = NSGraphicsContext(bitmapImageRep: rep) else { continue }
+            let frame = web.convert(shown, to: view)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            image.draw(in: NSRect(x: frame.minX, y: view.isFlipped ? view.bounds.height - frame.maxY : frame.minY, width: frame.width, height: frame.height))
+            NSGraphicsContext.restoreGraphicsState()
+        }
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
     }
 }

@@ -289,6 +289,12 @@ public enum HTMLText {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// The mail's HTML as a page to draw. Whatever doctype it brought is replaced by the plain one, so every mail
+    /// is laid out by the same rules (as in webmail, where it sits inside a standards page) and its height can be measured.
+    public static func document(_ html: String) -> String {
+        "<!doctype html>" + html.replacingOccurrences(of: "^\\s*(<\\?xml[^>]*>\\s*)?<!doctype[^>]*>", with: "", options: [.regularExpression, .caseInsensitive])
+    }
+
     public static func entities(_ text: String) -> String {
         guard text.contains("&") else { return text }
         var s = text

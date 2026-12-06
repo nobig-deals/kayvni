@@ -436,3 +436,14 @@ private func makeStore() throws -> (Store, Int64) {
     try store.saveDayBrief(first, day: "2026-12-25", accountId: 0, inputHash: "d", model: "claude-sonnet-5-5")
     #expect(try store.dayBrief(day: "2026-12-06", accountId: 0) == nil)
 }
+
+@Test func aMessageKeepsItsHTMLNextToTheText() throws {
+    let (store, a) = try makeStore()
+    var rich = msg(a, "m1", thread: "t1", date: 100, body: "Ahoj Radko")
+    rich.bodyHTML = Data("<p>Ahoj <b>Radko</b></p>".utf8)
+    try store.ingest([rich, msg(a, "m2", thread: "t1", date: 200, body: "jen text")])
+    let messages = try store.messages(inThread: try store.threads()[0].id)
+    #expect(messages.map(\.hasHTML) == [true, false])
+    #expect(try store.messageHTML(messages[0].id) == "<p>Ahoj <b>Radko</b></p>")
+    #expect(try store.messageHTML(messages[1].id) == nil)
+}

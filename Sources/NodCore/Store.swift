@@ -214,11 +214,19 @@ public final class Store: Sendable {
     public func messages(inThread threadId: Int64) throws -> [MessageRow] {
         try db.read {
             try MessageRow.fetchAll($0, sql: """
-                SELECT m.id, m.threadId, m.date, m.fromName, m.fromAddr, m.recipients, m.subject, m.flags, b.text
+                SELECT m.id, m.threadId, m.date, m.fromName, m.fromAddr, m.recipients, m.subject, m.flags, b.text,
+                       COALESCE(b.html IS NOT NULL, 0) AS hasHTML
                 FROM message m LEFT JOIN message_body b ON b.messageId = m.id
                 WHERE m.threadId = ? ORDER BY m.date
                 """, arguments: [threadId])
         }
+    }
+
+    /// The HTML a message came with, nil when it came as plain text only.
+    public func messageHTML(_ messageId: Int64) throws -> String? {
+        try db.read {
+            try Data.fetchOne($0, sql: "SELECT html FROM message_body WHERE messageId = ?", arguments: [messageId])
+        }.map { String(decoding: $0, as: UTF8.self) }
     }
 
     // MARK: Search
