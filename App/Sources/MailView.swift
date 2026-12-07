@@ -479,8 +479,10 @@ struct ProposalPanel: View {
         @Bindable var model = model
         VStack(alignment: .leading, spacing: 0) {
             Text("Claude navrhuje").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accentText)
-            Text(proposal.summary).font(.system(size: 15, weight: .semibold)).lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true).padding(.top, 3)
+            if !proposal.summary.isEmpty {
+                Text(proposal.summary).font(.system(size: 15, weight: .semibold)).lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 3)
+            }
             if proposal.draft != nil {
                 TextEditor(text: $model.draft)
                     .font(.system(size: 14)).lineSpacing(3)
@@ -518,6 +520,15 @@ struct ProposalPanel: View {
                         .help(model.titled(.archive, "Archivovat bez odpovědi"))
                 }
                 Button("Vyřídím sám") { model.dismiss(threadId) }.buttonStyle(PillButtonStyle(prominent: false))
+                // A notification address is never answered by mail: one click stops the replies to it for good.
+                if proposal.kind == .reply || proposal.kind == .remind {
+                    Spacer(minLength: 8)
+                    Menu("Nenavrhovat odpovědi") {
+                        NoReplyChoices(threadId: threadId, address: model.detail?.messages.last { !$0.isSent }?.fromAddr)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize().foregroundStyle(Theme.sec)
+                    .help("Claude přestane navrhovat odpovědi na poštu od tohoto odesílatele, třeba na notifikace")
+                }
             }
             .padding(.top, 14)
         }

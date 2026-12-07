@@ -204,13 +204,17 @@ public struct TriageEngine: Sendable {
 
     /// Builds the request for one conversation, plus a hash that changes when the conversation,
     /// the rules, the models or the prompt change.
-    public func buildRequest(thread: ThreadRow, messages: [MessageRow], account: Account, knownTopics: [String], now: Date) -> (request: MessagesRequest, inputHash: String) {
-        let body = conversation(thread: thread, messages: messages, account: account, knownTopics: knownTopics, now: now)
+    /// `noReply`: the owner does not answer this sender by mail (`Store.noReplyRule`).
+    public func buildRequest(thread: ThreadRow, messages: [MessageRow], account: Account, knownTopics: [String], now: Date,
+                             noReply: Bool = false) -> (request: MessagesRequest, inputHash: String) {
+        let body = conversation(thread: thread, messages: messages, account: account, knownTopics: knownTopics, now: now, noReply: noReply)
         let rules = settings.userRules.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = MessagesRequest(model: settings.model, maxTokens: settings.maxTokens, system: system(systemPrompt()),
                                       messages: [.init(role: "user", content: body)], effort: settings.effort, schema: Self.schema)
         let drafts = separateDrafts ? settings.draftModel ?? "" : ""
+        // The marker is added only when set, so results stored before the rule existed keep their hash.
         let material = "\(Self.promptVersion)|\(settings.model)|\(drafts)|\(rules)|" + messages.map { "\($0.id):\($0.text?.count ?? 0)" }.joined(separator: ",")
+            + (noReply ? "|no-reply" : "")
         let hash = SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
         return (request, hash)
     }
@@ -253,12 +257,17 @@ public struct TriageEngine: Sendable {
     }
 
     /// The conversation as Claude reads it: today, the owner, known topics, and the latest messages without quotes.
-    func conversation(thread: ThreadRow, messages: [MessageRow], account: Account, knownTopics: [String], now: Date) -> String {
+    func conversation(thread: ThreadRow, messages: [MessageRow], account: Account, knownTopics: [String], now: Date, noReply: Bool = false) -> String {
         let stamp = Date.FormatStyle(date: .numeric, time: .shortened, locale: Locale(identifier: "en_GB"), timeZone: .current)
         let shown = messages.suffix(settings.maxMessages)
         var body = "Today: \(now.formatted(Date.FormatStyle(date: .complete, time: .shortened, locale: Locale(identifier: "en_GB"), timeZone: .current)))\n"
         body += "Owner: \(account.name) <\(account.email)>\n"
-        body += "Known topics: \(knownTopics.isEmpty ? "none yet" : knownTopics.joined(separator: "; "))\n\n"
+        body += "Known topics: \(knownTopics.isEmpty ? "none yet" : knownTopics.joined(separator: "; "))\n"
+        if noReply {
+            body += "The owner does not answer this sender by mail (for example a notification address): propose no reply and no reminder. "
+                + "When the owner has to act somewhere else, say where in the gist.\n"
+        }
+        body += "\n"
         body += "<conversation subject=\"\(Self.escape(thread.subject))\">\n"
         if messages.count > shown.count { body += "[\(messages.count - shown.count) older messages left out]\n" }
         for m in shown {
@@ -297,6 +306,17 @@ public struct TriageEngine: Sendable {
 
     public enum Outcome: Sendable, Equatable { case saved, unchanged, missing }
 
+    /// The button text for a step the answer left without one.
+    static func usualLabel(_ kind: Proposal.Kind) -> String {
+        switch kind {
+        case .reply: "Odeslat odpověď"
+        case .calendar: "Přidat do kalendáře"
+        case .archive: "Archivovat"
+        case .remind: "Odeslat připomenutí"
+        case .none: ""
+        }
+    }
+
     /// Triages one thread. Skips the API call when nothing changed since the last result.
     @discardableResult
     public func triage(threadId: Int64, now: Date = Date()) async throws -> Outcome {
@@ -304,7 +324,8 @@ public struct TriageEngine: Sendable {
               let account = try store.accounts().first(where: { $0.id == thread.accountId }) else { return .missing }
         let messages = try store.messages(inThread: threadId)
         let topics = try store.topics().map(\.name)
-        let (request, hash) = buildRequest(thread: thread, messages: messages, account: account, knownTopics: topics, now: now)
+        let noReply = try store.noReplyRule(forThread: threadId) != nil
+        let (request, hash) = buildRequest(thread: thread, messages: messages, account: account, knownTopics: topics, now: now, noReply: noReply)
 
         if let old = try store.triage(forThread: threadId), old.inputHash == hash {
             try store.saveTriage(old)   // clears the job
@@ -314,13 +335,17 @@ public struct TriageEngine: Sendable {
         guard let out = try? JSONDecoder().decode(TriageOutput.self, from: Data(response.text.utf8)) else {
             throw ClaudeError.badOutput("not the triage schema: \(response.text.prefix(200))")
         }
+        var p = out.proposal
+        // The owner does not answer this sender by mail, whatever the answer proposes.
+        if noReply, p.kind == .reply || p.kind == .remind { p.kind = .none }
+        // A step that comes with its reason but without the button text gets the usual words for that step.
+        if p.kind != .none, ModelText.clean(p.label).isEmpty, !ModelText.clean(p.why + p.summary).isEmpty { p.label = Self.usualLabel(p.kind) }
         // A blank answer would leave the thread with nothing to show; it goes back for another try.
         // A missing gist alone is fine (the list falls back to the subject), as long as a step is proposed.
-        let proposed = out.proposal.kind != .none && !ModelText.clean(out.proposal.label).isEmpty
+        let proposed = p.kind != .none && !ModelText.clean(p.label).isEmpty
         guard proposed || !ModelText.clean(out.gist).isEmpty else {
             throw ClaudeError.badOutput("blank triage: \(response.text.prefix(200))")
         }
-        let p = out.proposal
         var draft = ModelText.clean(p.draft)
         var inputTokens = response.usage.inputTokens + (response.usage.cacheReadInputTokens ?? 0) + (response.usage.cacheCreationInputTokens ?? 0)
         var outputTokens = response.usage.outputTokens

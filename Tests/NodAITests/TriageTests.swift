@@ -283,3 +283,28 @@ func setUp(_ script: [(Int, String, [String: String])], rules: String = "", mode
     #expect(events.map(\.title) == ["Vánoční besídka", "Upéct cukroví"])
     #expect(events[1].guessed && events[0].durationMinutes == 90)
 }
+
+@Test func aStepWithItsReasonButNoButtonTextIsKept() async throws {
+    let noLabel = #"{"state":"fyi","category":"newsletter","tone":"neutral","chip":"","gist":"","points":[],"topic":"","proposal":{"kind":"archive","label":"","short":"","summary":"","draft":"","why":"Automatický upozorňovací e-mail.","after":"done"}}"#
+    let (engine, _, store, id) = try setUp([answer(noLabel)])
+    #expect(try await engine.triage(threadId: id) == .saved)
+    #expect(try store.triage(forThread: id)?.proposalValue?.label == "Archivovat")
+    #expect(try store.requeueBlankTriage() == 0)
+}
+
+@Test func noReplyIsProposedToASenderTheOwnerDoesNotAnswer() async throws {
+    // Claude proposes a reply anyway; the rule wins.
+    let (engine, transport, store, id) = try setUp([answer(goodTriage), answer(goodTriage)])
+    #expect(try await engine.triage(threadId: id) == .saved)
+    #expect(try store.triage(forThread: id)?.proposalValue?.kind == .reply)
+
+    try store.setNoReply("example.com", true)
+    #expect(try store.triage(forThread: id)?.proposal == nil)
+    try store.enqueueTriage(id)
+    #expect(try await engine.triage(threadId: id) == .saved)   // the rule changes the input, so Claude is asked again
+    #expect(try store.triage(forThread: id)?.proposal == nil)
+    #expect(try store.triage(forThread: id)?.gist == "Radka chce harmonogram ještě před kickoffem")
+    let sent = try #require(transport.bodies.last?["messages"] as? [[String: Any]])
+    #expect("\(sent)".contains("does not answer this sender by mail"))
+    #expect(!"\(transport.bodies[0])".contains("does not answer this sender by mail"))
+}

@@ -170,7 +170,7 @@ public final class Store: Sendable {
         args.append(limit)
         if filter.queue {
             // Start from the queue, which is small, rather than scanning every thread.
-            conditions.append("j.status IN ('pending', 'running', 'failed')")
+            conditions.append(Self.inQueue)
             let sql = """
                 SELECT \(Self.threadColumns) FROM ai_job j JOIN thread t ON t.id = j.threadId LEFT JOIN triage g ON g.threadId = t.id
                 WHERE j.kind = 'triage' AND \(conditions.joined(separator: " AND "))
@@ -603,6 +603,62 @@ public final class Store: Sendable {
     }
 
     /// Who the newest message not written by the owner came from.
+    // MARK: Senders without a reply
+
+    /// Domains where each address is a different person, so a rule for the whole domain makes no sense.
+    public static let sharedMailDomains: Set<String> = [
+        "gmail.com", "googlemail.com", "seznam.cz", "email.cz", "post.cz", "centrum.cz", "volny.cz", "atlas.cz", "outlook.com",
+        "hotmail.com", "live.com", "icloud.com", "me.com", "yahoo.com", "proton.me", "protonmail.com",
+    ]
+
+    /// "example.com" for "info@mail.example.com": the part a rule for the whole sender uses. Nil for shared mail domains.
+    public static func ownDomain(of address: String) -> String? {
+        guard let host = address.lowercased().split(separator: "@").last.map(String.init), address.contains("@"), host.contains(".") else { return nil }
+        return sharedMailDomains.contains(host) ? nil : host
+    }
+
+    /// The owner does not answer this sender by mail: a full address, or a domain for every address under it.
+    /// Turning it on also takes back the replies Claude has proposed to that sender and the owner has not used.
+    /// Returns the results as they were, so the change can be taken back with `saveTriage`.
+    @discardableResult
+    public func setNoReply(_ sender: String, _ on: Bool, at: Int64 = Int64(Date().timeIntervalSince1970)) throws -> [TriageRecord] {
+        let rule = sender.lowercased()
+        return try db.write { db in
+            guard on else {
+                try db.execute(sql: "DELETE FROM no_reply_sender WHERE address = ?", arguments: [rule])
+                return []
+            }
+            try db.execute(sql: "INSERT OR REPLACE INTO no_reply_sender(address, at) VALUES (?, ?)", arguments: [rule, at])
+            var changed: [TriageRecord] = []
+            let open = try TriageRecord.fetchAll(db, sql: "SELECT * FROM triage WHERE actedAt IS NULL AND json_extract(proposal, '$.kind') IN ('reply', 'remind')")
+            for record in open {
+                guard let from = try String.fetchOne(db, sql: Self.lastIncoming, arguments: [record.threadId]), Self.noReply(rule, covers: from) else { continue }
+                changed.append(record)
+                try db.execute(sql: "UPDATE triage SET proposal = NULL WHERE threadId = ?", arguments: [record.threadId])
+            }
+            return changed
+        }
+    }
+
+    public func noReplySenders() throws -> [String] {
+        try db.read { try String.fetchAll($0, sql: "SELECT address FROM no_reply_sender ORDER BY address") }
+    }
+
+    /// The rule that covers the newest message from the other side, nil when the owner answers this sender.
+    public func noReplyRule(forThread threadId: Int64) throws -> String? {
+        try db.read { db in
+            guard let from = try String.fetchOne(db, sql: Self.lastIncoming, arguments: [threadId]) else { return nil }
+            return try String.fetchAll(db, sql: "SELECT address FROM no_reply_sender").first { Self.noReply($0, covers: from) }
+        }
+    }
+
+    private static let lastIncoming = "SELECT fromAddr FROM message WHERE threadId = ? AND (flags & 8) = 0 ORDER BY date DESC LIMIT 1"
+
+    static func noReply(_ rule: String, covers address: String) -> Bool {
+        let address = address.lowercased()
+        return rule.contains("@") ? address == rule : address.hasSuffix("@" + rule) || address.hasSuffix("." + rule)
+    }
+
     public func lastSender(_ threadId: Int64) throws -> (name: String, address: String)? {
         try db.read { db in
             try Row.fetchOne(db, sql: "SELECT fromName, fromAddr FROM message WHERE threadId = ? AND (flags & 8) = 0 ORDER BY date DESC LIMIT 1", arguments: [threadId])
@@ -894,13 +950,17 @@ public final class Store: Sendable {
         }
     }
 
+    /// What the Incoming folder holds: mail waiting for Claude or being read, and mail whose sorting failed.
+    /// A failed one the owner archived is settled, so it leaves.
+    static let inQueue = "(j.status IN ('pending', 'running') OR (j.status = 'failed' AND t.inInbox = 1))"
+
     /// Queue sizes by status ("pending", "running", "failed"), for the Incoming folder.
     public func queueCounts(accountId: Int64? = nil) throws -> [String: Int] {
         try db.read { db in
             var out: [String: Int] = [:]
             for r in try Row.fetchAll(db, sql: """
                 SELECT j.status, COUNT(*) AS n FROM ai_job j JOIN thread t ON t.id = j.threadId
-                WHERE j.kind = 'triage' AND j.status IN ('pending', 'running', 'failed') AND t.trashed = 0
+                WHERE j.kind = 'triage' AND \(Self.inQueue) AND t.trashed = 0
                   \(accountId == nil ? "" : "AND t.accountId = ?")
                 GROUP BY j.status
                 """, arguments: accountId.map { [$0] } ?? []) { out[r["status"]] = r["n"] }

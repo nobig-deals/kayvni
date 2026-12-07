@@ -567,3 +567,59 @@ private func makeStore() throws -> (Store, Int64) {
     #expect(try store.events(from: 0, to: 20_000).map(\.title) == ["Porada"])
     #expect(try store.event(icalUID: "abc@google.com", accountId: a)?.myResponse == "declined")
 }
+
+@Test func aFailedThreadTheOwnerArchivedLeavesTheIncomingQueue() throws {
+    let (store, a) = try makeStore()
+    try store.ingest([msg(a, "m1", thread: "t1", date: 1_000), msg(a, "m2", thread: "t2", date: 900)], triageSince: 0)
+    let first = try store.claimTriageJobs(limit: 1)[0]
+    try store.failTriageJob(threadId: first, error: "blank triage", retryAfter: 60, maxAttempts: 1)
+    #expect(try store.threads(ThreadFilter(queue: true)).count == 2)
+    let before = try #require(try store.snapshot(first))
+
+    try store.archive(first)
+    #expect(try store.threads(ThreadFilter(queue: true)).map(\.id).contains(first) == false)
+    #expect(try store.queueCounts() == ["pending": 1])
+
+    try store.restore(before)   // taking the archive back brings the failed one back too
+    #expect(try store.queueCounts() == ["pending": 1, "failed": 1])
+}
+
+@Test func aSenderWithoutReplyLosesItsProposedReplies() throws {
+    let (store, a) = try makeStore()
+    func mail(_ id: String, from: String) -> IncomingMessage {
+        IncomingMessage(accountId: a, providerId: id, providerThreadId: "t-\(id)", date: 1_000, fromName: "", fromAddr: from,
+                        subject: id, snippet: "", bodyText: "Nový komentář k úkolu.")
+    }
+    try store.ingest([mail("a", from: "Notifikace@ukoly.example.com"), mail("b", from: "info@mail.ukoly.example.com"),
+                      mail("c", from: "jana@example.org")], triageSince: 0)
+    let ids = Dictionary(uniqueKeysWithValues: try store.threads().map { ($0.subject, $0.id) })
+    let reply = Proposal(kind: .reply, label: "Odeslat odpověď", summary: "Odpovědět na komentář.", draft: "Díky")
+    for id in ids.values {
+        try store.saveTriage(TriageRecord(threadId: id, state: .me, chip: "", gist: "Komentář k úkolu", points: [], proposal: reply,
+                                          topic: nil, model: "test", promptVersion: 1, inputHash: "h"))
+    }
+    #expect(Store.ownDomain(of: "info@mail.ukoly.example.com") == "mail.ukoly.example.com")
+    #expect(Store.ownDomain(of: "jana@gmail.com") == nil)   // each address there is another person
+
+    // One address: only its conversation changes.
+    let taken = try store.setNoReply("notifikace@ukoly.example.com", true)
+    #expect(taken.map(\.threadId) == [ids["a"]!])
+    #expect(try store.triage(forThread: ids["a"]!)?.proposal == nil)
+    #expect(try store.triage(forThread: ids["a"]!)?.state == .me)   // the owner may still have to act elsewhere
+    #expect(try store.triage(forThread: ids["b"]!)?.proposalValue?.kind == .reply)
+    #expect(try store.noReplyRule(forThread: ids["b"]!) == nil)
+
+    // The whole domain covers the addresses under it, and nobody else.
+    try store.setNoReply("ukoly.example.com", true)
+    #expect(try store.noReplyRule(forThread: ids["b"]!) == "ukoly.example.com")
+    #expect(try store.triage(forThread: ids["b"]!)?.proposal == nil)
+    #expect(try store.noReplyRule(forThread: ids["c"]!) == nil)
+    #expect(try store.triage(forThread: ids["c"]!)?.proposalValue?.kind == .reply)
+
+    // Taking the rule back restores what was proposed.
+    try store.setNoReply("notifikace@ukoly.example.com", false)
+    try store.setNoReply("ukoly.example.com", false)
+    for record in taken { try store.saveTriage(record) }
+    #expect(try store.noReplySenders().isEmpty)
+    #expect(try store.triage(forThread: ids["a"]!)?.proposalValue?.kind == .reply)
+}

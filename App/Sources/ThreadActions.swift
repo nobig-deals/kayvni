@@ -108,6 +108,7 @@ struct ThreadMenu: View {
             }
             if !many {
                 Divider()
+                Menu("Nenavrhovat odpovědi", systemImage: "nosign") { NoReplyChoices(threadId: row.id) }
                 Button("Claude to zařadil špatně…", systemImage: "exclamationmark.bubble") { model.feedbackFor = row.id }
             }
         }

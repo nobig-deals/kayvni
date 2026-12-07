@@ -583,6 +583,7 @@ private struct UsageSettings: View {
 private struct RuleSettings: View {
     @Environment(AppModel.self) private var model
     @State private var senders: [(address: String, category: MailCategory)] = []
+    @State private var noReply: [String] = []
     @State private var corrections: [Feedback] = []
     @State private var count = 0
     @State private var confirmForget = false
@@ -610,6 +611,28 @@ private struct RuleSettings: View {
                 Text("Pošta od odesílatele")
             } footer: {
                 Text("Pošta z těchto adres se zařadí rovnou, bez Clauda. Výjimkou jsou Důležité: ty Claude dál čte, aby navrhl další krok.")
+            }
+
+            Section {
+                if noReply.isEmpty {
+                    Text("Zatím žádní. Přibudou tlačítkem Nenavrhovat odpovědi u návrhu odpovědi, třeba u notifikací.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(noReply, id: \.self) { sender in
+                    HStack {
+                        Text(sender)
+                        Spacer()
+                        Button {
+                            try? model.store.setNoReply(sender, false)
+                            load()
+                        } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless).help("Zrušit pravidlo")
+                    }
+                }
+            } header: {
+                Text("Bez návrhu odpovědi")
+            } footer: {
+                Text("Na poštu z těchto adres a domén Claude odpověď nenavrhne. Dál ji čte a řekne, co po tobě chce.")
             }
 
             Section {
@@ -650,6 +673,7 @@ private struct RuleSettings: View {
 
     private func load() {
         senders = (try? model.store.senderRules()) ?? []
+        noReply = (try? model.store.noReplySenders()) ?? []
         corrections = (try? model.store.corrections()) ?? []
         count = (try? model.store.correctionCount()) ?? 0
     }

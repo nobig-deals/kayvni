@@ -326,6 +326,16 @@ enum Schema {
             CREATE INDEX event_ical ON event(icalUID) WHERE icalUID IS NOT NULL;
             """)
         }
+        m.registerMigration("v17-no-reply") { db in
+            try db.execute(sql: """
+            -- Senders the owner does not answer by mail, such as a notification address: a full address,
+            -- or a domain ("example.com") for every address under it. Claude proposes no reply to their mail.
+            CREATE TABLE no_reply_sender(
+              address TEXT PRIMARY KEY,
+              at INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            """)
+        }
         return m
     }
 }
