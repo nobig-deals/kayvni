@@ -181,7 +181,7 @@ extension AppModel {
 
     /// ⌘Z takes back what the bar at the bottom offers to take back, as long as no text has the cursor.
     private func takesUndo(_ event: NSEvent) -> Bool {
-        guard view != .calendar, composing == nil, undo?.revert != nil, let window = event.window,
+        guard view != .calendar, composing == nil, toasts.contains(where: { $0.revert != nil }), let window = event.window,
               window.attachedSheet == nil, !(window.firstResponder is NSText) else { return false }
         return Shortcut(event: event) == Shortcut(key: "z", mods: .command)
     }

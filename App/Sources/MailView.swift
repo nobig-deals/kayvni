@@ -14,10 +14,10 @@ struct MailView: View {
             VStack(spacing: 0) {
                 if model.box == .drafts, !model.isSearching { draftList }
                 else if model.rows.isEmpty { emptyList } else { list }
-                if let undo = model.undo { UndoBar(undo: undo) }
             }
             // With the conversation closed the list is a table over the whole width.
             .frame(width: table ? nil : 350).frame(maxWidth: table ? .infinity : nil)
+            .overlay(alignment: .bottomLeading) { ToastStack().frame(maxWidth: 420) }
             if table {
                 EmptyView()
             } else if model.box == .drafts, !model.isSearching {
@@ -146,25 +146,56 @@ struct MailView: View {
     }
 }
 
-/// The dark bar that says what just happened and takes it back. Under the list in the mail, at the bottom of Dnes.
+/// The last few notices, newest at the bottom, over the foot of the list in the mail and of Dnes.
+struct ToastStack: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ForEach(model.toasts.suffix(3), id: \.id) { toast in
+                UndoBar(undo: toast).transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .padding(.horizontal, 8).padding(.bottom, 8)
+        .animation(.snappy(duration: 0.22), value: model.toasts.map(\.id))
+    }
+}
+
+/// One dark notice: what just happened and to what, with "Vrátit" when it can be taken back.
+/// It closes by itself (`AppModel.show`), and stays while the pointer is over it.
 struct UndoBar: View {
     @Environment(AppModel.self) private var model
     let undo: Undo
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(undo.message).foregroundStyle(.white).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(undo.message).font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                if let detail = undo.detail {
+                    Text(detail).font(.system(size: 12)).foregroundStyle(.white.opacity(0.62)).lineLimit(1).truncationMode(.tail)
+                }
+            }
             Spacer(minLength: 4)
             if let follow = undo.follow {
-                Button(follow.title) { follow.action() }.buttonStyle(.plain)
+                Button(follow.title) { model.closeToast(undo.id); follow.action() }.buttonStyle(.plain)
                     .font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(hex: 0x7DB9FF))
             }
-            Button(undo.revert == nil ? "Zavřít" : "Vrátit") { model.undoLast() }.buttonStyle(.plain)
-                .font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(hex: 0x7DB9FF))
+            if undo.revert != nil {
+                Button("Vrátit") { model.revertToast(undo.id) }.buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(hex: 0x7DB9FF))
+            }
+            Button { model.closeToast(undo.id) } label: {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).frame(width: 18, height: 18).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(.white.opacity(0.55)).help("Zavřít")
         }
-        .padding(.horizontal, 12).padding(.vertical, 9)
+        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 9)
         .background(Color(hex: 0x2C2C2E), in: RoundedRectangle(cornerRadius: 10))
-        .padding(.horizontal, 8).padding(.bottom, 8)
+        .shadow(color: .black.opacity(0.2), radius: 8, y: 2)
+        .onHover { inside in
+            if inside { model.hoveredToast = undo.id } else if model.hoveredToast == undo.id { model.hoveredToast = nil }
+        }
     }
 }
 

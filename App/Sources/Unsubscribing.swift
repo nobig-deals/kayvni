@@ -54,7 +54,7 @@ extension AppModel {
                 try await google.send(accountId: accountId, to: [mail.to], cc: [], subject: mail.subject, body: mail.body, replyTo: nil)
                 return "Odhlašovací e-mail pro \(who) je odeslaný."
             } catch {
-                undo = Undo(message: "Odhlášení se neodeslalo: \(error.localizedDescription)")
+                undo = Undo(message: "Odhlášení se neodeslalo: \(error.localizedDescription)", life: 15)
                 return nil
             }
         }

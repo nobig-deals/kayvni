@@ -52,7 +52,7 @@ extension AppModel {
                 try? store.setMyResponse(id, before)
                 calendar.reload()
                 loadDetail()
-                undo = Undo(message: "Odpověď na pozvánku se neodeslala: \(error.localizedDescription)")
+                undo = Undo(message: "Odpověď na pozvánku se neodeslala: \(error.localizedDescription)", life: 15)
             }
         }
     }

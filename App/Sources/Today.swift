@@ -166,7 +166,7 @@ struct TodayView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .overlay(alignment: .bottomLeading) {
-                if let undo = model.undo { UndoBar(undo: undo).frame(width: 420).padding(.leading, 20).padding(.bottom, 8) }
+                ToastStack().frame(width: 420).padding(.leading, 12)
             }
         }
         .background(Color(hex: 0xF3F3F6))

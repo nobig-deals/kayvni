@@ -70,6 +70,7 @@ struct Detail {
 
 /// The last change, kept so it can be taken back.
 struct Undo {
+    let id = UUID()
     var message: String
     /// Nil when the notice has nothing to take back.
     var revert: (@MainActor () -> Void)?
@@ -77,6 +78,12 @@ struct Undo {
     var threadId: Int64?
     /// A second button beside "Vrátit", such as showing what was just added.
     var follow: (title: String, action: @MainActor () -> Void)?
+    /// What the change was made to, on a second line: the conversation's sender and title.
+    var detail: String?
+    /// A notice with a key takes the place of the one shown under the same key, like the steps of one send.
+    var key: String?
+    /// Seconds until the notice closes by itself; nil for the usual time.
+    var life: Double?
 }
 
 @MainActor @Observable
@@ -193,7 +200,15 @@ final class AppModel {
         }
     }
     var notice = ""
-    var undo: Undo?
+    /// The notices at the bottom of the list, oldest first. Each closes by itself after a while.
+    var toasts: [Undo] = []
+    /// The notice under the pointer, which stays open while it is there.
+    var hoveredToast: UUID?
+    /// The newest notice. Setting one adds it to the stack.
+    var undo: Undo? {
+        get { toasts.last }
+        set { if let newValue { show(newValue) } else if !toasts.isEmpty { toasts.removeLast() } }
+    }
     var drafts: [Draft] = []
     /// The message open in the compose sheet.
     var composing: Draft?
@@ -270,6 +285,15 @@ final class AppModel {
         // and the conversation is selected again, to see what the confirmation left behind.
         if let t = value("-thread"), let row = rows.first(where: { $0.subject.hasPrefix(t) }) {
             selection = row.id
+            // With -archive, on the demo data only: it and the conversation that takes its place are archived,
+            // to see where the selection lands and how the notices stack.
+            if args.contains("-archive"), args.contains("-demo") {
+                Task {
+                    try? await Task.sleep(for: .seconds(1))
+                    archive(row.id)
+                    if let next = selection { archive(next) }
+                }
+            }
             if args.contains("-confirm") {
                 Task {
                     try? await Task.sleep(for: .seconds(1.5))
@@ -313,7 +337,8 @@ final class AppModel {
         spentMonth = (try? store.usage(from: Usage.monthStart(), to: Usage.far).cost) ?? 0
     }
 
-    func reload(selectFirst: Bool = false) {
+    /// `fallback`: the conversation to show when the shown one is no longer in the list; else the first one.
+    func reload(selectFirst: Bool = false, fallback: Int64? = nil) {
         do {
             accounts = try store.accounts()
             calendar.accounts = accounts
@@ -331,7 +356,9 @@ final class AppModel {
             waitingSubjects = Set(try store.threads(ThreadFilter(state: .me), limit: 200).map(\.subject))
             rows = isSearching ? try store.search(search, accountId: accountId) : try store.threads(filter, limit: 80)
             if !picked.isEmpty { picked.formIntersection(rows.map(\.id)); if picked.count < 2 { picked = [] } }
-            if selectFirst || selection == nil || !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
+            if selectFirst || selection == nil || !rows.contains(where: { $0.id == selection }) {
+                selection = (selectFirst ? nil : fallback).flatMap { id in rows.contains { $0.id == id } ? id : nil } ?? rows.first?.id
+            }
             loadDetail()
             if view == .today { loadToday() }
         } catch { notice = "Chyba databáze: \(error)" }
@@ -423,6 +450,7 @@ final class AppModel {
         let text = detail?.row.id == threadId ? draft : (proposal.draft ?? "")
         let row = try? store.thread(threadId)
         let isGoogle = row.map { r in accounts.first { $0.id == r.accountId }?.kind == "gmail" } ?? false
+        let about = named([threadId])
         advance(from: threadId) { try store.markActed(threadId: threadId, newState: next, chip: chip) }
         if isGoogle, (proposal.kind == .reply || proposal.kind == .remind), !text.isEmpty, let row,
            let sender = try? store.lastSender(threadId) {
@@ -434,7 +462,7 @@ final class AppModel {
             return
         }
         undo = Undo(message: isGoogle ? "\(proposal.label): hotovo" : "\(proposal.label): zaznamenáno, ukázkový účet nic neodesílá",
-                    revert: { [store] in try? store.saveTriage(record) }, threadId: threadId)
+                    revert: { [store] in try? store.saveTriage(record) }, threadId: threadId, detail: about)
     }
 
     /// How long a message waits before it leaves, so "Vrátit" can still take it back.
@@ -455,10 +483,10 @@ final class AppModel {
                 }
                 onSent?()
                 // A newer message may be counting down by now; its "Vrátit" stays.
-                if self.waitingSend == nil { self.undo = Undo(message: "\(what): odesláno.") }
+                if self.waitingSend == nil { self.undo = Undo(message: "\(what): odesláno.", key: "send") }
             } catch {
                 revert()
-                self.undo = Undo(message: "\(what) se neodeslala: \(error.localizedDescription)")
+                self.undo = Undo(message: "\(what) se neodeslala: \(error.localizedDescription)", key: "send", life: 15)
             }
             self.reload()
         }
@@ -466,6 +494,8 @@ final class AppModel {
             try? await Task.sleep(for: .seconds(Self.sendDelay))
             guard let self, !Task.isCancelled else { return }
             self.waitingSend = nil
+            // From here it cannot be taken back, and the notice says so.
+            self.undo = Undo(message: "\(what): odesílám…", key: "send", life: 60)
             await deliver()
         }
         waitingSend = (timer, deliver)
@@ -473,7 +503,7 @@ final class AppModel {
             timer.cancel()
             self?.waitingSend = nil
             revert()
-        }, threadId: replyTo)
+        }, threadId: replyTo, key: "send", life: 60)
     }
 
     /// Sends the message that is still counting down, without waiting for the rest of its delay.
@@ -536,17 +566,51 @@ final class AppModel {
     func dismiss(_ ids: [Int64]) {
         let records = ids.compactMap { try? store.triage(forThread: $0) }
         guard !records.isEmpty else { return }
+        let detail = named(records.map(\.threadId))
         advance(from: records.map(\.threadId)) { for r in records { try store.markActed(threadId: r.threadId, newState: .done) } }
         undo = Undo(message: counted("Označeno jako vyřízené", records.count),
-                    revert: { [store] in for r in records { try? store.saveTriage(r) } }, threadId: records[0].threadId)
+                    revert: { [store] in for r in records { try? store.saveTriage(r) } }, threadId: records[0].threadId, detail: detail)
     }
 
+    /// Adds a notice to the stack and closes it after its time: longer when it offers to take something back.
+    func show(_ toast: Undo) {
+        if let key = toast.key { toasts.removeAll { $0.key == key } }
+        toasts.append(toast)
+        if toasts.count > 4 { toasts.removeFirst(toasts.count - 4) }
+        // A notice that offers a next step stays longest, one that only says what happened the shortest.
+        let id = toast.id, life = toast.life ?? (toast.follow != nil ? 12 : toast.revert == nil ? 5 : 8)
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(life))
+            while self?.hoveredToast == id { try? await Task.sleep(for: .seconds(1)) }
+            self?.closeToast(id)
+        }
+    }
+
+    func closeToast(_ id: UUID) {
+        toasts.removeAll { $0.id == id }
+        if hoveredToast == id { hoveredToast = nil }
+    }
+
+    /// Takes back the newest change that can be taken back.
     func undoLast() {
-        guard let u = undo else { return }
-        undo = nil
+        if let toast = toasts.last(where: { $0.revert != nil }) { revertToast(toast.id) }
+    }
+
+    func revertToast(_ id: UUID) {
+        guard let u = toasts.first(where: { $0.id == id }) else { return }
+        closeToast(id)
         u.revert?()
         reload()
         if let id = u.threadId, rows.contains(where: { $0.id == id }) { selection = id }
+    }
+
+    /// "Radka Lípová: Přístupy do Shoptetu" for one conversation, the titles in a row for several.
+    func named(_ ids: [Int64]) -> String? {
+        let found = ids.compactMap { id in rows.first { $0.id == id } ?? (try? store.thread(id)) }
+        guard let first = found.first else { return nil }
+        guard found.count == 1 else { return found.map(\.title).joined(separator: ", ") }
+        let who = first.participants.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        return who.isEmpty ? first.title : "\(who): \(first.title)"
     }
 
     // MARK: Acting on a thread
@@ -563,6 +627,7 @@ final class AppModel {
     func change(_ ids: [Int64], _ message: String, remote: Remote? = nil, _ body: (Int64) throws -> Void) {
         guard let first = ids.first else { return }
         let saved = ids.map { id in (id: id, snapshot: try? store.snapshot(id), record: try? store.triage(forThread: id)) }
+        let detail = named(ids)
         advance(from: ids) { for id in ids { try body(id) } }
         if let remote { for id in ids { google.onThread(id, remote.forward) } }
         undo = Undo(message: counted(message, ids.count), revert: { [store, google] in
@@ -571,7 +636,7 @@ final class AppModel {
                 if let snapshot = item.snapshot { try? store.restore(snapshot) }
                 if let remote { google.onThread(item.id, remote.back) }
             }
-        }, threadId: first)
+        }, threadId: first, detail: detail)
     }
 
     /// "Archivováno", or "Archivováno: 3 konverzace" when it was more than one.
@@ -681,14 +746,15 @@ final class AppModel {
 
     /// Makes the change and, when the shown conversation left the list, shows the one that took its place.
     private func advance(from ids: [Int64], _ change: () throws -> Void) {
-        let index = rows.firstIndex { ids.contains($0.id) }
-        do { try change() } catch { notice = "Chyba: \(error)"; return }
-        let wasSelected = selection.map(ids.contains) ?? false
-        picked = []
-        reload()
-        if wasSelected, let shown = selection, !rows.contains(where: { $0.id == shown }), let index, !rows.isEmpty {
-            selection = rows[min(index, rows.count - 1)].id
+        // The next one down takes the place of the shown conversation, so the owner stays where they were in the list;
+        // at the end of the list it is the one above.
+        var next: Int64?
+        if let shown = selection, ids.contains(shown), let index = rows.firstIndex(where: { $0.id == shown }) {
+            next = rows[index...].first { !ids.contains($0.id) }?.id ?? rows[..<index].last { !ids.contains($0.id) }?.id
         }
+        do { try change() } catch { notice = "Chyba: \(error)"; return }
+        picked = []
+        reload(fallback: next)
     }
 
     // MARK: Writing mail
